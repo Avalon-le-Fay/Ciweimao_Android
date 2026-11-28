@@ -26,7 +26,16 @@ h1{font-size:20px;margin:0}button{font:inherit;background:#fff;border:1px solid 
       product:'popup',width:'100%',https:true,lang:'zh-cn',timeout:20000},function(captcha){
       captcha.appendTo('#captcha');
       captcha.onReady(function(){document.getElementById('status').textContent='请点击下方按钮完成验证';});
-      captcha.onSuccess(function(){var result=captcha.getValidate();if(result)notify('result',result);});
+      captcha.onSuccess(function(){
+        var result;
+        try{result=captcha.getValidate();}catch(error){notify('error');return;}
+        // Send only GT3 fields. Missing/null/type errors are diagnosed natively;
+        // a false result must terminate explicitly instead of waiting for timeout.
+        if(result&&typeof result==='object'&&!Array.isArray(result)){
+          notify('result',{geetest_challenge:result.geetest_challenge,
+            geetest_validate:result.geetest_validate,geetest_seccode:result.geetest_seccode});
+        }else{notify('result',{});}
+      });
       captcha.onError(function(){notify('error');});
     });
   };

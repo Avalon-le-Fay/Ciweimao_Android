@@ -61,11 +61,13 @@ internal object OfficialNativeTransport {
 
     fun post(
         context: Context,
+        userType: Int,
         path: String,
         userAgent: String,
         body: ByteArray,
         timeoutSeconds: Long,
     ): OfficialHttpResponse {
+        require(userType == 1 || userType == 2) { "invalid native user type" }
         val appContext = context.applicationContext
         OfficialNativeEnvironment.unavailableReason()?.let { reason ->
             throw OfficialNativeUnavailableException(reason)
@@ -88,6 +90,7 @@ internal object OfficialNativeTransport {
         val timeout = timeoutSeconds.coerceIn(1L, 300L) * 1000L
         val envelope = try {
             nativePost(
+                userType = userType,
                 path = "/" + path.trimStart('/'),
                 userAgent = userAgent,
                 caBundlePath = caBundle.absolutePath,
@@ -205,6 +208,7 @@ internal object OfficialNativeTransport {
     }
 
     private external fun nativePost(
+        userType: Int,
         path: String,
         userAgent: String,
         caBundlePath: String,

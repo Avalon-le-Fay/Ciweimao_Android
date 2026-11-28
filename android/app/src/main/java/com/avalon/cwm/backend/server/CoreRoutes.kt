@@ -13,7 +13,7 @@ internal class CoreRoutes(
     private val accessSessions: AccessSessions,
     private val port: Int,
 ) : RouteModule {
-    private val imageProxy = ImageProxy()
+    private val imageProxy = ImageProxy(context.cacheDir)
 
     override fun handle(
         session: NanoHTTPD.IHTTPSession,

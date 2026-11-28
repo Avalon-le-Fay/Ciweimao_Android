@@ -111,19 +111,13 @@ internal fun excerptSpan(selected: List<OrderedOnlineChapter>): String? {
 }
 
 /**
- * 未审核章写进成品时的标题：原样使用目录里的原标题字段，并补上目录推断出的章号。
- *
- * 官方对未审核章只给占位文本、自身不带编号（编号只印在正常章节标题里，如“185.Mortis”）；
- * “184”这类章号来自 chapterDisplayNumbers 的推断。标题自带编号（如“165.该章节未审核
- * 通过”）时原样保留；推断不出编号（跳号 / 首尾缺口）时保持原样，绝不拿会漂移的 TOC 序号顶上。
- * 用户确认（2026-10-04）：占位章要显示“184.该章节未审核通过”。
+ * 未审核章写进成品时的标题：保留目录原标题，不补推断章号；空白标题回退为状态文本。
+ * 章号推断仍用于下载记录与节选文件名，不改变成品标题。
  */
 internal fun pendingChapterHeading(chapter: OrderedOnlineChapter): String {
     val original = chapter.fallbackTitle.trim()
     if (original.isEmpty()) return "审核未通过"
-    if (titleChapterNumber(original) != null) return original
-    val number = chapter.displayNumber ?: return original
-    return "$number.$original"
+    return original
 }
 
 /**

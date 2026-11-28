@@ -8,15 +8,39 @@ internal enum class LoginVerification { NONE, HUMAN, SECONDARY }
 
 class NeedHumanVerificationException : CiweimaoException("请完成人机验证后继续登录")
 
+/** Opaque GT3 credentials. Only upstream may decide whether a proof is valid. */
 class GeetestProof(val challenge: String, val validate: String, val seccode: String) {
     init {
-        require(Regex("[0-9a-fA-F]{32}([0-9a-fA-F]{2})?").matches(challenge)) { "极验 challenge 格式无效" }
-        require(Regex("[0-9a-fA-F]{32}").matches(validate)) { "极验 validate 格式无效" }
-        require(seccode == validate + "|jordan") { "极验 seccode 格式无效" }
+        checkField("challenge", challenge)
+        checkField("validate", validate)
+        checkField("seccode", seccode)
     }
     fun fields(): Map<String, String> = mapOf(
         "geetest_challenge" to challenge, "geetest_validate" to validate, "geetest_seccode" to seccode,
     )
+
+    companion object {
+        const val MAX_FIELD_LENGTH = 256
+
+        internal fun hasControlCharacters(value: String): Boolean =
+            value.any { it.isISOControl() || it == '\u2028' || it == '\u2029' }
+
+        private fun checkField(name: String, value: String) {
+            require(value.isNotBlank()) { "极验 $name 为空" }
+            require(value.length <= MAX_FIELD_LENGTH) { "极验 $name 长度超限（最多 $MAX_FIELD_LENGTH 字符）" }
+            require(!hasControlCharacters(value)) { "极验 $name 包含控制字符或换行" }
+        }
+
+        internal fun fromJson(data: JSONObject): GeetestProof {
+            fun field(name: String): String {
+                val value = data.opt("geetest_$name")
+                require(value != null && value !== JSONObject.NULL) { "极验回调缺少 $name 字段" }
+                require(value is String) { "极验 $name 必须为字符串" }
+                return value
+            }
+            return GeetestProof(field("challenge"), field("validate"), field("seccode"))
+        }
+    }
 }
 
 /** Keeps only expiring challenge metadata; never passwords, login tokens or proofs. */
@@ -54,8 +78,7 @@ internal class GeetestSessions(
     fun consume(loginName: String, config: CiweimaoClientConfig, result: JSONObject?): GeetestProof? {
         if (result == null) return null
         val id = result.optString("session_id")
-        val proof = GeetestProof(result.optString("geetest_challenge"),
-            result.optString("geetest_validate"), result.optString("geetest_seccode"))
+        val proof = GeetestProof.fromJson(result)
         synchronized(pending) {
             val session = pending[id] ?: throw IllegalArgumentException("人机验证已失效，请重新登录")
             require(session.expires > nowMillis()) { "人机验证已过期，请重新登录" }

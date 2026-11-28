@@ -1,5 +1,6 @@
 package com.avalon.cwm.backend.online.latest
 
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -11,7 +12,9 @@ import javax.crypto.spec.SecretKeySpec
 
 object LatestProtocol {
     const val VERSION = "2.9.366"
-    const val BASE_URL = "https://app1.happybooker.cn/"
+    /** Guest/default route; authenticated requests must use baseUrlForReaderId. */
+    const val BASE_URL = "https://app1.hbooker.com/"
+    private const val HAPPYBOOKER_BASE_URL = "https://app1.happybooker.cn/"
     const val RESPONSE_SEED = "sD6doAOcW7hm7iaeK6UlcdtAIWlZGlBr"
     const val DEFAULT_ACCOUNT = "cmw666"
 
@@ -23,6 +26,12 @@ object LatestProtocol {
 
     /** 本项目只支持 2.9.366。 */
     fun isLatestVersion(version: String): Boolean = version.trim() == VERSION
+
+    /** Matches UrlConstants.getUserType(); account is not a reader ID. */
+    fun userType(readerId: String): Int = if (readerId.trim().lastOrNull() in '1'..'5') 1 else 2
+
+    fun baseUrlForReaderId(readerId: String): String =
+        if (userType(readerId) == 1) HAPPYBOOKER_BASE_URL else BASE_URL
 
     /** Only the core API paths confirmed by the 2.9.365 captures/native strings. */
     fun isAllowedApiPath(path: String): Boolean =
@@ -75,27 +84,8 @@ object LatestProtocol {
         )
     }
 
-    fun formEncode(value: String): String {
-        val bytes = value.toByteArray(StandardCharsets.UTF_8)
-        val output = StringBuilder(bytes.size * 3)
-        bytes.forEach { byte ->
-            val valueInt = byte.toInt() and 0xff
-            when {
-                valueInt in 'a'.code..'z'.code ||
-                    valueInt in 'A'.code..'Z'.code ||
-                    valueInt in '0'.code..'9'.code ||
-                    valueInt == '-'.code || valueInt == '.'.code ||
-                    valueInt == '_'.code || valueInt == '~'.code -> output.append(valueInt.toChar())
-                valueInt == ' '.code -> output.append('+')
-                else -> {
-                    output.append('%')
-                    output.append(UPPER_HEX[valueInt ushr 4])
-                    output.append(UPPER_HEX[valueInt and 0x0f])
-                }
-            }
-        }
-        return output.toString()
-    }
+    fun formEncode(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name())
 
     private fun calculateP(
         accountWire: String,
@@ -150,7 +140,6 @@ object LatestProtocol {
         return output.toString()
     }
 
-    private const val UPPER_HEX = "0123456789ABCDEF"
     private const val LOWER_HEX = "0123456789abcdef"
     private const val BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 

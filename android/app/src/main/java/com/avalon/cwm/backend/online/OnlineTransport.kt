@@ -173,6 +173,7 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
             try {
                 val response = OfficialNativeTransport.post(
                     context = context,
+                    userType = LatestProtocol.userType(config.readerId),
                     path = path,
                     userAgent = config.userAgent(),
                     body = body,
@@ -195,16 +196,7 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
 
     /** Android network stack; signed request bytes remain unchanged. */
     private fun requestLatestOkHttp(path: String, body: ByteArray): RawHttpResponse {
-        val url = CIWEIMAO_LATEST_BASE_URL.toHttpUrl().resolve(path)
-            ?: throw IllegalArgumentException("API 路径无效: $path")
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "*/*")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("charsets", "utf-8")
-            .header("User-Agent", config.userAgent())
-            .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-            .build()
+        val request = buildLatestOkHttpRequest(path, body)
         client.newCall(request).execute().use { response ->
             val payload = response.body?.bytes() ?: ByteArray(0)
             if (payload.size > MAX_API_RESPONSE_BYTES) {
@@ -212,6 +204,22 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
             }
             return RawHttpResponse(response.code, payload.toString(Charsets.US_ASCII))
         }
+    }
+
+    /** Shared request builder also allows routing checks without network access. */
+    internal fun buildLatestOkHttpRequest(path: String, body: ByteArray): Request {
+        val cleanPath = "/" + path.trimStart('/')
+        require(LatestProtocol.isAllowedApiPath(cleanPath)) { "API 路径未在核心白名单中: $path" }
+        val url = LatestProtocol.baseUrlForReaderId(config.readerId).toHttpUrl().resolve(cleanPath)
+            ?: throw IllegalArgumentException("API 路径无效: $path")
+        return Request.Builder()
+            .url(url)
+            .header("Accept", "*/*")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("charsets", "utf-8")
+            .header("User-Agent", config.userAgent())
+            .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+            .build()
     }
 
     private fun requestLegacy(

@@ -22,3 +22,8 @@ __pycache__/
 *.log
 *.tmp
 *.swp
+
+# Local verification artifacts and migration notes
+/verification/
+MIGRATION-*.md
+*.md

@@ -11,7 +11,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import com.avalon.cwm.backend.online.GeetestProof
+import android.util.Log
+import com.avalon.cwm.backend.online.GeetestCallback
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 
@@ -95,15 +96,21 @@ internal class GeetestDialog(private val activity: Activity) {
         } else if (uri.host == "error") {
             finish(JSONObject().put("ok", false).put("error", "极验组件加载或验证失败，请重新尝试"))
         } else if (uri.host == "result") {
-            try {
-                val raw = uri.getQueryParameter("data").orEmpty()
-                require(raw.length in 1..1024)
-                val data = JSONObject(raw)
-                val proof = GeetestProof(data.optString("geetest_challenge"),
-                    data.optString("geetest_validate"), data.optString("geetest_seccode"))
-                finish(JSONObject(proof.fields()).put("ok", true))
+            val result = try {
+                GeetestCallback.parse(uri.getQueryParameter("data").orEmpty())
             } catch (_: Exception) {
-                finish(JSONObject().put("ok", false).put("error", "极验结果格式无效，请重新验证"))
+                // Never log the URI or exception: either may contain credentials.
+                Log.w("CwmGeetest", "result rejected;stage=callback_processing")
+                finish(JSONObject().put("ok", false).put("error", "极验回调处理失败，请重新验证"))
+                return true
+            }
+            val proof = result.proof
+            if (proof != null) {
+                Log.i("CwmGeetest", "result accepted;${result.diagnostic}")
+                finish(JSONObject(proof.fields()).put("ok", true))
+            } else {
+                Log.w("CwmGeetest", "result rejected;${result.error};${result.diagnostic}")
+                finish(JSONObject().put("ok", false).put("error", result.error))
             }
         }
         return true

@@ -190,6 +190,7 @@ JNIEXPORT jbyteArray JNICALL
 Java_com_avalon_cwm_backend_online_latest_OfficialNativeTransport_nativePost(
     JNIEnv *env,
     jobject receiver,
+    jint user_type,
     jstring path_value,
     jstring user_agent_value,
     jstring ca_bundle_value,
@@ -209,6 +210,10 @@ Java_com_avalon_cwm_backend_online_latest_OfficialNativeTransport_nativePost(
     struct CwmResponse response = {0};
     jbyteArray envelope = NULL;
 
+    if (user_type != 1 && user_type != 2) {
+        cwm_throw_io(env, "invalid native user type");
+        return NULL;
+    }
     pthread_once(&g_curl_once, cwm_load_curl);
     if (!g_curl_ready) {
         cwm_throw_io(env, "official libcurl initialization failed");
@@ -244,15 +249,18 @@ Java_com_avalon_cwm_backend_online_latest_OfficialNativeTransport_nativePost(
     if ((*env)->ExceptionCheck(env)) goto cleanup;
     body[body_size] = '\0';
 
-    static const char host[] = "https://app1.happybooker.cn";
-    const size_t url_size = sizeof(host) - 1 + strlen(path) + 1;
+    static const char happybooker_host[] = "https://app1.happybooker.cn";
+    static const char hbooker_host[] = "https://app1.hbooker.com";
+    const char *host = user_type == 1 ? happybooker_host : hbooker_host;
+    const size_t host_length = strlen(host);
+    const size_t url_size = host_length + strlen(path) + 1;
     url = (char *)malloc(url_size);
     if (url == NULL) {
         cwm_throw_io(env, "native URL allocation failed");
         goto cleanup;
     }
-    memcpy(url, host, sizeof(host) - 1);
-    strcpy(url + sizeof(host) - 1, path);
+    memcpy(url, host, host_length);
+    strcpy(url + host_length, path);
 
     static const char user_agent_prefix[] = "User-Agent: ";
     const size_t user_agent_size = sizeof(user_agent_prefix) - 1 + strlen(user_agent) + 1;
