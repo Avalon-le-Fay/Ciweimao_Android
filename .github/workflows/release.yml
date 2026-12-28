@@ -2,6 +2,11 @@ name: Build Android Release
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "从分支手动构建时填写 vX.Y.Z，选择标签构建时留空"
+        required: false
+        type: string
   push:
     tags:
       - "v*"
@@ -29,32 +34,32 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      - name: Run offline regression tests
+        run: |
+          set -euo pipefail
+          node --test tests/*.cjs
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
+          cd android
+          gradle :app:testDebugUnitTest --stacktrace
+
       - name: Build unsigned Release APKs (arm64-v8a + universal)
         shell: bash
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           cd android
-          VERSION_NAME="dev"
-          VERSION_ARGS=""
-          # 版本号从 Git tag 注入：v2.1.3 → versionName=2.1.3、versionCode=20103。
-          # 非 v* 触发（workflow_dispatch）时使用 build.gradle 中的默认值。
-          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            CLEAN_VERSION="${GITHUB_REF_NAME#v}"
-            if [[ "$CLEAN_VERSION" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
-              PATCH="${BASH_REMATCH[4]:-0}"
-              VERSION_CODE=$(( ${BASH_REMATCH[1]} * 10000 + ${BASH_REMATCH[2]} * 100 + PATCH ))
-              VERSION_NAME="$CLEAN_VERSION"
-              VERSION_ARGS="-PversionCode=${VERSION_CODE} -PversionName=${CLEAN_VERSION}"
-              echo "版本注入: versionCode=${VERSION_CODE}, versionName=${CLEAN_VERSION}"
-            else
-              echo "::error::无法从 tag '${GITHUB_REF_NAME}' 解析版本号（期望 vX.Y.Z）"
-              exit 1
-            fi
+          TAG="$MANUAL_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            TAG="$GITHUB_REF_NAME"
           fi
+          VERSION="$(python3 release_version.py "$TAG")"
+          read -r VERSION_NAME VERSION_CODE <<< "$VERSION"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           # -PabiSplits=true 打开 build.gradle 里的 ABI 拆分：
           # app-arm64-v8a-release-unsigned.apk / app-universal-release-unsigned.apk
-          gradle assembleRelease -PabiSplits=true ${VERSION_ARGS} --stacktrace
+          gradle assembleRelease -PabiSplits=true "-PversionCode=$VERSION_CODE" "-PversionName=$VERSION_NAME" --stacktrace
           ls -lh app/build/outputs/apk/release/
 
       - name: Decode signing keystore
@@ -140,51 +145,26 @@ jobs:
 
           echo "DIST=$DIST" >> "$GITHUB_ENV"
 
-      - name: Verify APK ABIs
+      - name: Verify signed versions, native bundles and 16 KB alignment
         shell: bash
         run: |
           set -euo pipefail
-          ARM64="$DIST/CwmSync-${VERSION_NAME}-arm64-v8a.apk"
-          UNIVERSAL="$DIST/CwmSync-${VERSION_NAME}-universal.apk"
-
-          echo "== arm64 APK 内的 ABI =="
-          unzip -l "$ARM64" | grep -oE 'lib/[^/]+/' | sort -u
-          echo "== universal APK 内的 ABI =="
-          unzip -l "$UNIVERSAL" | grep -oE 'lib/[^/]+/' | sort -u
-
-          # arm64 分包只允许 arm64
-          if unzip -l "$ARM64" | grep -q 'lib/armeabi-v7a/'; then
-            echo "::error::arm64 分包里出现了 armeabi-v7a"
-            exit 1
-          fi
-          # universal 必须同时覆盖 32 位和 64 位
-          if ! unzip -l "$UNIVERSAL" | grep -q 'lib/arm64-v8a/'; then
-            echo "::error::universal 缺少 arm64-v8a"
-            exit 1
-          fi
-          if ! unzip -l "$UNIVERSAL" | grep -q 'lib/armeabi-v7a/'; then
-            echo "::error::universal 缺少 armeabi-v7a"
-            exit 1
-          fi
-
-      - name: Check 16 KB page-size compatibility
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          STATUS=0
-          ZIPALIGN="$(
-            find "$ANDROID_HOME/build-tools" \
-              -type f -name zipalign \
-              | sort -V \
-              | tail -n 1
-          )"
-          for APK in "$DIST"/*.apk; do
-            echo "== $APK =="
-            "$ZIPALIGN" -c -P 16 -v 4 "$APK" || STATUS=1
-            python3 android/check_16kb_alignment.py "$APK" || STATUS=1
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -type f -name zipalign | sort -V | tail -n 1)"
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -type f -name aapt2 | sort -V | tail -n 1)"
+          test -x "$ZIPALIGN"
+          test -x "$AAPT2"
+          for ABI in arm64-v8a universal; do
+            APK="$DIST/CwmSync-$VERSION_NAME-$ABI.apk"
+            BADGING="$("$AAPT2" dump badging "$APK" | sed -n '1p')"
+            if [[ "$BADGING" != *"name='com.avalon.cwm'"* ||
+                  "$BADGING" != *"versionName='$VERSION_NAME'"* ||
+                  "$BADGING" != *"versionCode='$VERSION_CODE'"* ]]; then
+              echo "::error::签名包与预期的应用或版本不符 ($ABI)"
+              exit 1
+            fi
+            "$ZIPALIGN" -c -P 16 4 "$APK"
+            python3 android/check_16kb_alignment.py "$APK" "$ABI"
           done
-          exit "$STATUS"
 
       - name: Upload signed Release APKs
         uses: actions/upload-artifact@v6

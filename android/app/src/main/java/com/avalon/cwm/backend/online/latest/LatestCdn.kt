@@ -6,7 +6,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URL
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -107,7 +106,7 @@ object LatestCdn {
                     throw IOException("章节 CDN zlib 数据不完整")
                 }
             }
-            return output.toByteArray().toString(StandardCharsets.UTF_8)
+            return output.toByteArray().decodeToString(throwOnInvalidSequence = true)
         } finally {
             inflater.end()
         }

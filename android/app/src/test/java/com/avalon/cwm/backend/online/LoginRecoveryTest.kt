@@ -1,0 +1,268 @@
+package com.avalon.cwm.backend.online
+
+import com.avalon.cwm.backend.server.passwordChangeResponse
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.IOException
+
+class LoginRecoveryTest {
+    private val config = CiweimaoClientConfig(transportBackend = CIWEIMAO_TRANSPORT_OKHTTP, loginRevision = "A")
+    private val phone = "2-123456"
+    private val login = "fixture@example.invalid"
+    private var time = 0L
+    private var sends = 0
+    private var checked = 0
+    private var loseResponse = false
+    private var rejectedWith: String? = null
+    private val sms = PhoneSmsSessions(
+        prepare = { number, _ -> CiweimaoAuth.PhoneCodeSession(number, "account", "dummy", "device", time) },
+        send = { _, _, _ ->
+            sends++
+            rejectedWith?.let { throw CiweimaoApiException(it, "fixture") }
+            if (loseResponse) throw IOException("lost response")
+        },
+        authenticate = { _, _, _, _ ->
+            checked++
+            JSONObject().put("account", "account").put("login_token", "dummy")
+        },
+        nowMillis = { time },
+    )
+
+    @After fun clear() { PasswordResetSessions.clear() }
+
+    @Test fun loginChangeDuringPreparationPreventsSmsAndCooldown() {
+        var revision = "A"
+        val sessions = PhoneSmsSessions(
+            requireCurrent = { require(revision == it) },
+            prepare = { number, _ ->
+                revision = "B"
+                CiweimaoAuth.PhoneCodeSession(number, "account", "dummy", "device", time)
+            },
+            send = { _, _, _ -> sends++ },
+        )
+        assertThrows(IllegalArgumentException::class.java) { sessions.sendCode(phone, config) }
+        assertEquals(0, sends)
+        sessions.sendCode(phone, config.copy(loginRevision = revision))
+        assertEquals(1, sends)
+    }
+
+    @Test fun lookupRecoversOnlyTheBoundSendAndNeverAnAuthenticatedIdentity() {
+        val request = "message-1"
+        fun lookup() = sms.sendStatus(phone, config, request)
+        assertFalse(lookup().has("sms_session_id"))
+        assertEquals(0, sends)
+        val id = sms.sendCode(phone, config, requestId = request).getString("sms_session_id")
+        assertTrue(lookup().getBoolean("code_sent"))
+        assertEquals(id, lookup().getString("sms_session_id"))
+        assertFalse(sms.sendStatus("2-123457", config, request).has("sms_session_id"))
+        assertFalse(sms.sendStatus(phone, config.copy(loginRevision = "B"), request).has("sms_session_id"))
+        assertFalse(sms.sendStatus(phone, config, "message-2").has("sms_session_id"))
+        time += PhoneSmsSessions.RESEND_MILLIS
+        assertEquals(0L, lookup().getLong("retry_after_seconds"))
+        assertEquals(id, sms.sendCode(phone, config, requestId = request).getString("sms_session_id"))
+        sms.login(id, phone, "123456", config)
+        assertFalse(lookup().has("sms_session_id"))
+        assertEquals(1, sends)
+    }
+
+    @Test fun lookupKeepsUncertaintyAndExpiresWithTheSession() {
+        loseResponse = true
+        sms.sendCode(phone, config, requestId = "message-1")
+        val receipt = sms.sendStatus(phone, config, "message-1")
+        assertFalse(receipt.getBoolean("code_sent"))
+        assertTrue(receipt.getBoolean("send_uncertain"))
+        assertTrue(receipt.has("sms_session_id"))
+        time += PhoneSmsSessions.TTL_MILLIS
+        assertFalse(sms.sendStatus(phone, config, "message-1").has("sms_session_id"))
+        assertEquals(1, sends)
+    }
+
+    @Test fun uncertainResendRenewsTheWindowAndActiveCooldownReportsRemainingTime() {
+        val first = sms.sendCode(phone, config).getString("sms_session_id")
+        time = 20_000
+        val limited = sms.sendCode(phone, config)
+        assertEquals(580L, limited.getLong("expires_in_seconds"))
+        assertEquals(40L, limited.getLong("retry_after_seconds"))
+        time = PhoneSmsSessions.TTL_MILLIS - 1
+        loseResponse = true
+        val receipt = sms.sendCode(phone, config)
+        assertTrue(receipt.getBoolean("send_uncertain"))
+        assertEquals(first, receipt.getString("sms_session_id"))
+        assertEquals(600L, receipt.getLong("expires_in_seconds"))
+        time += 2
+        sms.login(first, phone, "123456", config)
+        assertEquals(1, checked)
+        assertEquals(2, sends)
+    }
+
+    @Test fun anInvalidSmsReplyCannotBeTreatedAsAConfirmedRejection() {
+        rejectedWith = "220008"
+        val rejected = sms.sendCode(phone, config)
+        assertFalse(rejected.optBoolean("send_uncertain"))
+        assertFalse(rejected.getBoolean("code_sent"))
+        time += PhoneSmsSessions.RESEND_MILLIS
+        rejectedWith = ""
+        val uncertain = sms.sendCode(phone, config)
+        assertTrue(uncertain.getBoolean("send_uncertain"))
+        assertEquals(rejected.getString("sms_session_id"), uncertain.getString("sms_session_id"))
+        sms.login(uncertain.getString("sms_session_id"), phone, "123456", config)
+        assertEquals(1, checked)
+    }
+
+    @Test fun lostActivationCanContinueOrBeExplicitlyAbandonedAfterCooldown() {
+        val first = sms.sendCode(phone, config).getString("sms_session_id")
+        sms.login(first, phone, "123456", config)
+        val pending = sms.sendCode(phone, config)
+        assertTrue(pending.getBoolean("activation_pending"))
+        assertFalse(pending.has("sms_session_id"))
+        assertFalse(sms.sendCode(phone, config, restart = true).getBoolean("ok"))
+        sms.login(first, phone, "123456", config)
+        assertEquals(1, checked)
+        assertEquals(1, sends)
+        time += PhoneSmsSessions.RESEND_MILLIS
+        val second = sms.sendCode(phone, config, restart = true).getString("sms_session_id")
+        assertNotEquals(first, second)
+        assertThrows(IllegalStateException::class.java) { sms.login(first, phone, "123456", config) }
+        assertEquals(2, sends)
+        assertThrows(IllegalArgumentException::class.java) { sms.sendCode(phone, config, restart = true) }
+    }
+
+    @Test fun anotherLoginInvalidatesTheFlowEvenWithAnIdenticalDevice() {
+        val first = sms.sendCode(phone, config).getString("sms_session_id")
+        val other = config.copy(loginRevision = "B")
+        assertThrows(IllegalArgumentException::class.java) { sms.login(first, phone, "123456", other) }
+        assertThrows(IllegalArgumentException::class.java) { sms.sendCode(phone, other, first) }
+        assertEquals(0, checked)
+        assertEquals(1, sends)
+    }
+
+    private fun prepareReset() {
+        PasswordResetSessions.get(login, config, { require(it == config.loginRevision) }) { CiweimaoAuth.PasswordResetSession(login, "fixture", "dummy") }
+    }
+
+    @Test fun lostPasswordReplyAndMissingBusinessCodeCannotBeRetriedWithTheSameCode() {
+        for (failure in listOf(IOException("timeout"), CiweimaoApiException("", "no result"), CiweimaoDecryptException("bad"))) {
+            prepareReset()
+            var attempts = 0
+            val result = PasswordResetSessions.modify(login, config) {
+                attempts++
+                throw failure
+            }
+            val response = passwordChangeResponse(result) { error("must not activate") }
+            assertFalse(response.getBoolean("ok"))
+            assertTrue(response.getBoolean("change_uncertain"))
+            assertThrows(IllegalArgumentException::class.java) {
+                PasswordResetSessions.modify(login, config) { attempts++; JSONObject() }
+            }
+            assertEquals(1, attempts)
+        }
+    }
+
+    @Test fun passwordChangeIsConfirmedEvenWhenIdentityOrActivationIsMissing() {
+        prepareReset()
+        val result = PasswordResetSessions.modify(login, config) { JSONObject().put("code", CIWEIMAO_OK_CODE) }
+        for (change in listOf(result, PasswordChange.Changed(JSONObject()))) {
+            val response = passwordChangeResponse(change) { throw IOException("activation failed") }
+            assertTrue(response.getBoolean("password_changed"))
+            assertFalse(response.getBoolean("auto_login"))
+        }
+        val activated = passwordChangeResponse(PasswordChange.Changed(JSONObject())) { JSONObject().put("ok", true) }
+        assertTrue(activated.getBoolean("auto_login"))
+    }
+
+    @Test fun resetIsBoundToTheLoginAndAllowsCorrectionOnlyAfterExplicitRejection() {
+        prepareReset()
+        assertThrows(IllegalArgumentException::class.java) {
+            PasswordResetSessions.modify(login, config.copy(loginRevision = "B")) { error("wrong revision") }
+        }
+        assertThrows(CiweimaoApiException::class.java) {
+            PasswordResetSessions.modify(login, config) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    PasswordResetSessions.modify(login, config) { error("concurrent submit") }
+                }
+                throw CiweimaoApiException("200001", "rejected")
+            }
+        }
+        assertTrue(PasswordResetSessions.modify(login, config) {
+            JSONObject().put("code", CIWEIMAO_OK_CODE)
+        } is PasswordChange.Changed)
+    }
+
+    @Test fun loginChangeDuringPreparationCancelsBothVerificationFlows() {
+        val session = AccountLoginSession()
+        session.seed(JSONObject().put("account", "offline").put("login_token", "fixture"))
+        var revision = "A"
+        fun checkCurrent(id: String) = require(id == revision)
+        val calls = mutableListOf<String>()
+        val loginFlow = AccountPasswordLogin(config, { path, _ ->
+            calls += path
+            revision = "B"
+            JSONObject().put("data", JSONObject().put("need_use_geetest", "2"))
+        }, session = session)
+        assertThrows(IllegalArgumentException::class.java) { loginFlow.sendCode(login, ::checkCurrent) }
+        assertEquals(listOf("signup/use_geetest"), calls)
+        revision = "A"
+        assertThrows(IllegalArgumentException::class.java) {
+            PasswordResetSessions.get(login, config, ::checkCurrent) {
+                revision = "C"
+                CiweimaoAuth.PasswordResetSession(login, "offline", "fixture")
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PasswordResetSessions.modify(login, config) { fail("stale form retained"); JSONObject() }
+        }
+    }
+
+    @Test fun twoWindowsCannotDispatchOverlappingSecondaryCodesAndFailureUnlocksTheForm() {
+        val session = AccountLoginSession()
+        session.seed(JSONObject().put("account", "offline").put("login_token", "fixture"))
+        var sent = 0
+        val secondary = AccountPasswordLogin(config, { path, _ ->
+            when (path) {
+                "signup/use_geetest" -> JSONObject().put("data", JSONObject().put("need_use_geetest", "2"))
+                "signup/send_verify_code" -> {
+                    sent++
+                    val competing = AccountPasswordLogin(config, { _, _ -> error("overlapping request") }, session = session)
+                    val busy = assertThrows(IllegalArgumentException::class.java) { competing.sendCode(login) {} }
+                    assertTrue(busy.message.orEmpty().contains("正在发送"))
+                    if (sent == 1) throw IOException("missing response")
+                    JSONObject().put("data", JSONObject().put("to_code", "target-$sent"))
+                }
+                else -> error("unexpected request")
+            }
+        }, session = session)
+        assertThrows(IOException::class.java) { secondary.sendCode(login) {} }
+        secondary.sendCode(login) {}
+        assertEquals("target-2", session.codeTarget())
+        secondary.sendCode(login) {}
+        assertEquals("target-3", session.codeTarget())
+        assertEquals(3, sent)
+    }
+
+    @Test fun obsoleteResetFormsReleaseTheirSlotsButCannotEvictCurrentOrInFlightForms() {
+        var current = "A"
+        fun prepare(name: String, revision: String = current) =
+            PasswordResetSessions.get(name, config.copy(loginRevision = revision), { require(it == current) }) {
+                CiweimaoAuth.PasswordResetSession(name, "offline", "fixture")
+            }
+        val original = prepare(login)
+        repeat(15) { prepare(it.toString()) }
+        assertThrows(IllegalArgumentException::class.java) { prepare("overflow") }
+        val result = PasswordResetSessions.modify(login, config) { session ->
+            assertSame(original, session)
+            current = "B"
+            val next = prepare(login)
+            assertNotSame(original, next)
+            assertThrows(IllegalArgumentException::class.java) { prepare("late", "A") }
+            assertSame(next, prepare(login))
+            repeat(14) { prepare(it.toString()) }
+            assertThrows(IllegalArgumentException::class.java) { prepare("overflow") }
+            JSONObject().put("code", CIWEIMAO_OK_CODE)
+        }
+        assertTrue(result is PasswordChange.Changed)
+        prepare("released")
+        assertThrows(IllegalArgumentException::class.java) { prepare("overflow") }
+    }
+}

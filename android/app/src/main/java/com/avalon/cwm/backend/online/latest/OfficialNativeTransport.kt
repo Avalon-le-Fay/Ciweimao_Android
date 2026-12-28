@@ -123,7 +123,7 @@ internal object OfficialNativeTransport {
         val apk = context.applicationInfo.sourceDir
         if (verifiedApk == apk) return
         val abi = Build.SUPPORTED_ABIS.firstOrNull(expectedLibraries::containsKey)
-            ?: throw IOException("当前 ABI 不支持 2.9.365 official_native")
+            ?: throw IOException("当前 ABI 不支持 official_native")
         val expected = requireNotNull(expectedLibraries[abi])
         ZipFile(apk).use { archive ->
             expected.forEach { (name, digest) ->

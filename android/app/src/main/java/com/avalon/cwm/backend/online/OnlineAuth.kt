@@ -3,7 +3,7 @@ package com.avalon.cwm.backend.online
 import org.json.JSONObject
 import java.util.UUID
 
-/** Authentication flows shared by the legacy and exact 2.9.365 protocols. */
+/** Authentication flows shared by the legacy and exact 2.9.366 protocols. */
 object CiweimaoAuth {
     internal data class PhoneCodeSession(
         val phoneNumber: String,
@@ -73,12 +73,13 @@ object CiweimaoAuth {
      */
     fun sendPasswordResetCode(
         loginName: String,
-        config: CiweimaoClientConfig = CiweimaoClientConfig(),
+        config: CiweimaoClientConfig,
+        requireCurrent: (String) -> Unit,
     ): JSONObject {
         val name = loginName.trim()
         require(name.isNotBlank()) { "请填写手机号或邮箱" }
         require(config.isLatest) { "忘记密码仅支持 2.9.366 协议" }
-        val session = passwordResetSession(name, config)
+        val session = passwordResetSession(name, config, requireCurrent)
         val timestamp = System.currentTimeMillis()
         val params = config.baseParameters().apply {
             put("account", session.account)
@@ -88,7 +89,8 @@ object CiweimaoAuth {
             put("hashvalue", LatestLoginCrypto.verificationHash(session.account, timestamp))
             if (name.contains("@")) put("email", name) else put("phone_num", normalizeLatestPhoneNumber(name))
         }
-        return postLatest("signup/send_verify_code", params, config)
+        requireCurrent(config.loginRevision)
+        return postLatest("signup/send_verify_code", params, config).also { requireCurrent(config.loginRevision) }
     }
 
     /** One transient pre-login identity shared by send-code and modify-password. */
@@ -103,7 +105,8 @@ object CiweimaoAuth {
     private fun passwordResetSession(
         loginName: String,
         config: CiweimaoClientConfig,
-    ): PasswordResetSession = PasswordResetSessions.get(loginName, config.appVersion) {
+        requireCurrent: (String) -> Unit,
+    ): PasswordResetSession = PasswordResetSessions.get(loginName, config, requireCurrent) {
         val identity = guest(config.copy(retries = 1), "android" + UUID.randomUUID())
         PasswordResetSession(
             loginName = loginName,
@@ -118,14 +121,10 @@ object CiweimaoAuth {
         config: CiweimaoClientConfig,
     ): JSONObject = CiweimaoTransport(config).request(path, parameters, method = "POST", retries = 1)
 
-    /**
-     * Official 366 ForgotPassActivity: signup/modify_passwd (81) already returns
-     * BindPhoneData{login_token,user_code,reader_info,prop_info}, and the client
-     * saves that identity and enters the main frame. So a successful password
-     * reset IS a login; the caller must activate this identity, not ask again.
-     */
-    fun modifyPassword(loginName: String, verifyCode: String, newPassword: String,
-                       config: CiweimaoClientConfig = CiweimaoClientConfig()): JSONObject {
+    /** The change can succeed even if the response cannot be used to log in. */
+    internal fun modifyPassword(
+        loginName: String, verifyCode: String, newPassword: String, config: CiweimaoClientConfig,
+    ): PasswordChange {
         val name = loginName.trim()
         require(name.isNotBlank() && verifyCode.isNotBlank() && newPassword.isNotEmpty()) { "请填写完整的改密信息" }
         require(newPassword.length in 6..15) { "密码需为 6-15 位" }
@@ -135,27 +134,24 @@ object CiweimaoAuth {
         // code, otherwise the server rejects the pairing.
         // Reuse the exact identity that sent the code. Creating a fresh guest here
         // would silently desynchronise the account from the issued verify code.
-        val session = PasswordResetSessions.find(name, config.appVersion)
-            ?: throw CiweimaoException("验证码会话已过期，请重新获取验证码")
         val params = config.baseParameters().apply {
-            put("account", session.account)
-            put("login_token", session.loginToken)
             put("ver_code", verifyCode.trim())
             put("passwd", newPassword)
             if (name.contains("@")) put("email", name) else put("phone_num", normalizeLatestPhoneNumber(name))
         }
-        // Account-security mutation: never replay on an unknown commit state.
-        val response = postLatest("signup/modify_passwd", params, config)
-        val identity = extractIdentity(response)
-        PasswordResetSessions.remove(name, config.appVersion)
-        return identity
+        return PasswordResetSessions.modify(name, config) { session ->
+            params["account"] = session.account
+            params["login_token"] = session.loginToken
+            postLatest("signup/modify_passwd", params, config)
+        }
     }
 
     /** Account/password secondary verification for both protocol versions. */
     fun sendCode(
         loginName: String,
-        config: CiweimaoClientConfig = CiweimaoClientConfig(),
-    ) = accountLogin(config, loginName).sendCode(loginName)
+        config: CiweimaoClientConfig,
+        requireCurrent: (String) -> Unit,
+    ) = accountLogin(config, loginName).sendCode(loginName, requireCurrent)
 
     internal fun seedAccountLogin(loginName: String, config: CiweimaoClientConfig, identity: JSONObject) {
         if (config.isLatest && identity.optString("app_version") == config.appVersion) {
@@ -242,7 +238,7 @@ object CiweimaoAuth {
         proof: GeetestProof? = null,
     ): JSONObject = accountLogin(config, loginName).login(loginName, password, verifyCode, proof)
 
-    /** Exact official 2.9.365 SMS login_v2 shape using the send-code session. */
+    /** Exact official 2.9.366 SMS login_v2 shape using the send-code session. */
     internal fun phoneCodeLogin(
         session: PhoneCodeSession,
         verifyCode: String,
@@ -315,56 +311,90 @@ object CiweimaoAuth {
 }
 
 
-/**
- * Bounded cache of transient pre-login identities for the two-step password reset.
- *
- * Keyed by (login name, app version) instead of the full device context so that a
- * device-profile change between "send code" and "modify password" cannot silently
- * rotate the session and desynchronise the account from the issued verify code.
- */
-internal object PasswordResetSessions {
-    private class Entry(val session: CiweimaoAuth.PasswordResetSession, var used: Long)
+internal sealed class PasswordChange {
+    object Unconfirmed : PasswordChange()
+    class Changed(val identity: JSONObject?) : PasswordChange()
+}
 
-    private val entries = linkedMapOf<String, Entry>()
+/** One reset per login revision, name and app version. Never rotate the pre-login
+ * account just because a device-profile field changed between the two steps. */
+internal object PasswordResetSessions {
+    private class Entry(val session: CiweimaoAuth.PasswordResetSession, var used: Long, var submitting: Boolean = false)
+
+    private val entries = linkedMapOf<Triple<String, String, String>, Entry>()
     private const val TTL_MILLIS = 30L * 60L * 1000L
     private const val MAX_ENTRIES = 16
+
+    private fun key(name: String, config: CiweimaoClientConfig) =
+        Triple(config.loginRevision, name, config.appVersion)
 
     @Synchronized
     fun get(
         loginName: String,
-        appVersion: String,
+        config: CiweimaoClientConfig,
+        requireCurrent: (String) -> Unit,
         create: () -> CiweimaoAuth.PasswordResetSession,
     ): CiweimaoAuth.PasswordResetSession {
+        // Only an authoritative current revision can retire old forms. A late request
+        // must never evict a newer form or erase an outstanding change receipt.
+        requireCurrent(config.loginRevision)
         val now = System.currentTimeMillis()
-        entries.entries.removeAll { now - it.value.used > TTL_MILLIS }
-        val key = key(loginName, appVersion)
-        entries[key]?.let { it.used = now; return it.session }
+        entries.entries.removeAll { (id, entry) ->
+            !entry.submitting && (id.first != config.loginRevision || now - entry.used > TTL_MILLIS)
+        }
+        val key = key(loginName, config)
+        entries[key]?.let {
+            check(!it.submitting) { "正在提交密码修改，请稍候" }
+            it.used = now
+            return it.session
+        }
         require(entries.size < MAX_ENTRIES) { "待完成的密码重置过多，请稍后再试" }
         val session = create()
+        requireCurrent(config.loginRevision)
         require(session.account.isNotBlank() && session.loginToken.isNotBlank()) {
             "预登录响应缺少有效会话，请稍后重试"
         }
-        entries[key] = Entry(session, now)
+        entries[key] = Entry(session, System.currentTimeMillis())
         return session
     }
 
-    @Synchronized
-    fun find(loginName: String, appVersion: String): CiweimaoAuth.PasswordResetSession? {
-        val now = System.currentTimeMillis()
-        entries.entries.removeAll { now - it.value.used > TTL_MILLIS }
-        val entry = entries[key(loginName, appVersion)] ?: return null
-        entry.used = now
-        return entry.session
+    fun modify(
+        name: String, config: CiweimaoClientConfig,
+        dispatch: (CiweimaoAuth.PasswordResetSession) -> JSONObject,
+    ): PasswordChange {
+        val key = key(name, config)
+        val entry = synchronized(this) {
+            val current = entries[key]
+            require(current != null && System.currentTimeMillis() - current.used <= TTL_MILLIS) {
+                "验证码会话已过期，请重新获取验证码"
+            }
+            require(!current.submitting) { "正在提交密码修改，请勿重复操作" }
+            current.submitting = true
+            current
+        }
+        var rejected = false
+        try {
+            val response = try {
+                dispatch(entry.session)
+            } catch (error: CiweimaoApiException) {
+                // The transport also uses this exception for a missing business code.
+                if (!error.explicitRejection) return PasswordChange.Unconfirmed
+                rejected = true
+                throw error
+            } catch (_: Exception) {
+                return PasswordChange.Unconfirmed
+            }
+            if (response.optString("code") != CIWEIMAO_OK_CODE) return PasswordChange.Unconfirmed
+            // Missing login metadata cannot undo a confirmed password change.
+            val identity = try { CiweimaoAuth.extractIdentity(response) } catch (_: Exception) { null }
+            return PasswordChange.Changed(identity)
+        } finally {
+            synchronized(this) {
+                if (rejected) entry.submitting = false
+                else if (entries[key] === entry) entries.remove(key)
+            }
+        }
     }
 
-    @Synchronized
-    fun remove(loginName: String, appVersion: String) {
-        entries.remove(key(loginName, appVersion))
-    }
-
-    @Synchronized
-    fun clear() { entries.clear() }
-
-    private fun key(loginName: String, appVersion: String): String =
-        "${loginName.length}:$loginName|${appVersion.length}:$appVersion"
+    @Synchronized fun clear() { entries.clear() }
 }

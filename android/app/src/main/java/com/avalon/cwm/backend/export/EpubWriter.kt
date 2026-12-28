@@ -5,9 +5,11 @@ import com.avalon.cwm.backend.core.Chapter
 import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.net.WebContentClient
+import com.avalon.cwm.backend.server.readImageBytes
 import org.json.JSONObject
-import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import org.jsoup.nodes.TextNode
 import org.jsoup.nodes.Entities
 import java.io.BufferedOutputStream
 import java.io.File
@@ -21,23 +23,25 @@ import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class EpubWriter(
-    private val web: WebContentClient,
+class EpubWriter internal constructor(
+    private val download: (String) -> ByteArray,
 ) {
-    data class Result(val chapters: Int, val images: Int)
+    constructor(web: WebContentClient) : this(web::getBytes)
+
+    data class Result(val chapters: Int, val images: Int, val missingImages: Int, val missingCover: Boolean)
 
     private data class ImageAsset(
         val id: String,
         val href: String,
         val mime: String,
-        val bytes: ByteArray,
+        val file: File,
+        val crc: Long,
     )
 
     private data class FetchedImage(
         val url: String,
         val bytes: ByteArray,
         val type: FileTools.ImageType,
-        val cachedFile: File?,
     )
 
     /** 一个分卷在 EPUB 里的独立标题页（目录里可点，正文里分页）。 */
@@ -51,8 +55,7 @@ class EpubWriter(
         val id: String,
         val href: String,
         val title: String,
-        val divisionTitle: String,
-        val body: String,
+        val content: String,
     )
 
     /** 按目录顺序切出的连续段：一卷（或没有卷名的一组章节）。 */
@@ -66,62 +69,47 @@ class EpubWriter(
         val chapters: List<Chapter>,
     )
 
-    fun write(book: Book, destination: File, imageCache: File? = null): Result {
+    fun write(
+        book: Book,
+        destination: File,
+        imageCache: File? = null,
+        previousImages: File? = imageCache,
+        previousOutput: File? = null,
+        checkActive: () -> Unit = {},
+    ): Result {
+        checkActive()
         destination.parentFile?.let(FileTools::ensureDirectory)
         imageCache?.let(FileTools::ensureDirectory)
 
+        // Publication supplies a fresh directory. A standalone writer also
+        // needs a private spool so renumbering cannot overwrite an unread image.
+        val temporaryImages = imageCache == null || imageCache == previousImages
+        val spool = if (temporaryImages) File(destination.parentFile, ".epub-images-${UUID.randomUUID()}")
+            else requireNotNull(imageCache)
+        try {
+            return writeBook(book, destination, imageCache, previousImages, previousOutput, spool, checkActive)
+        } finally {
+            if (temporaryImages) FileTools.deleteTree(spool)
+        }
+    }
+
+    private fun writeBook(
+        book: Book, destination: File, imageCache: File?, previousImages: File?, previousOutput: File?, spool: File,
+        checkActive: () -> Unit,
+    ): Result {
         val divisions = book.divisions.mapNotNull { division ->
             if (division.chapters.isEmpty()) return@mapNotNull null
             DivisionContent(division.title.trim(), division.chapters)
         }
         require(divisions.isNotEmpty()) { "没有可写入 EPUB 的章节" }
-
-        val chapterSources = divisions.flatMap { it.chapters }
         val imageUrls = linkedSetOf<String>()
-        chapterSources.forEach { chapter -> imageUrls += extractImageUrls(chapter.content) }
-        val urlMapFile = imageCache?.parentFile?.let { parent ->
-            File(parent, ".${imageCache.name}.urlmap.json")
-        }
-        val cachedUrlMap = readUrlMap(urlMapFile)
-        val fetchedImages: List<FetchedImage?> = when {
-            imageUrls.isEmpty() -> emptyList()
-            imageUrls.size == 1 -> imageUrls.map { url -> fetchImage(url, imageCache, cachedUrlMap) }
-            else -> {
-                val pool = Executors.newFixedThreadPool(minOf(IMAGE_FETCH_THREADS, imageUrls.size))
-                try {
-                    val tasks = imageUrls.map { url ->
-                        Callable { fetchImage(url, imageCache, cachedUrlMap) }
-                    }
-                    pool.invokeAll(tasks).map { future -> runCatching { future.get() }.getOrNull() }
-                } finally {
-                    pool.shutdownNow()
-                }
+        divisions.forEach { division ->
+            division.chapters.forEach { chapter ->
+                checkActive()
+                imageUrls += extractImageUrls(chapter.content)
             }
         }
-        val imagesByUrl = linkedMapOf<String, ImageAsset>()
-        val nextUrlMap = JSONObject()
-        fetchedImages.forEach { item ->
-            if (item == null) return@forEach
-            val index = imagesByUrl.size
-            val filename = "img_$index.${item.type.extension}"
-            val asset = ImageAsset(
-                id = "img_$index",
-                href = "images/$filename",
-                mime = item.type.mime,
-                bytes = item.bytes,
-            )
-            imagesByUrl[item.url] = asset
-            imageCache?.let { cache ->
-                val targetFile = File(cache, filename)
-                if (item.cachedFile == null || item.cachedFile.name != filename || !targetFile.isFile) {
-                    runCatching { targetFile.writeBytes(item.bytes) }
-                }
-                nextUrlMap.put(item.url, filename)
-            }
-        }
-        if (urlMapFile != null && nextUrlMap.length() > 0) {
-            runCatching { JsonFiles.write(urlMapFile, nextUrlMap) }
-        }
+        val imagesByUrl = stageImages(imageUrls, previousImages, previousOutput, spool, checkActive)
 
         var chapterIndex = 0
         var volumeIndex = 0
@@ -138,62 +126,139 @@ class EpubWriter(
                 )
             }
             val chapters = division.chapters.map { chapter ->
+                if (!chapter.pendingNotice) {
+                    val body = chapterBodyContent(chapter.content)
+                    check(body.text.isNotBlank() || body.imageUrls.any(imagesByUrl::containsKey)) {
+                        "章节「${chapter.title}」缺少正文或可用插图，已停止生成，请重试"
+                    }
+                }
                 chapterIndex += 1
                 ChapterAsset(
                     id = "chapter_$chapterIndex",
-                    href = "chapters/chapter_$chapterIndex.xhtml",
+                    href = "chapters/chapter_${chapterIndex}_b${book.id}_${if (chapter.pendingNotice) "p" else "c"}${chapter.id}.xhtml",
                     title = chapter.title,
-                    divisionTitle = division.title,
-                    body = chapterBody(chapter.title, chapter.content, imagesByUrl),
+                    content = chapter.content,
                 )
             }
             Section(volume, chapters)
         }
         val chapters = sections.flatMap { it.chapters }
 
+        val coverType = book.cover.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { FileTools.detectImage(it) }.getOrNull() }
+        val result = Result(chapters.size, imagesByUrl.size, imageUrls.size - imagesByUrl.size,
+            book.coverUrl.isNotBlank() && coverType == null)
         val identifier = "ciweimao_${book.id}_${UUID.randomUUID()}"
         val temporary = File(destination.parentFile, ".${destination.name}.${System.nanoTime()}.tmp")
         try {
             ZipOutputStream(BufferedOutputStream(FileOutputStream(temporary), ZIP_BUFFER_SIZE)).use { zip ->
                 zip.setLevel(Deflater.BEST_SPEED)
+                val missing = buildList {
+                    if (result.missingCover) add("cover")
+                    if (result.missingImages > 0) add("illustrations")
+                }
+                if (missing.isNotEmpty()) zip.setComment(EpubChapters.MISSING_IMAGE_PREFIX + missing.joinToString(","))
                 putStored(zip, "mimetype", "application/epub+zip".toByteArray(StandardCharsets.US_ASCII))
                 putText(zip, "META-INF/container.xml", containerXml())
                 putText(zip, "OEBPS/styles/book.css", stylesheet())
-                book.cover.takeIf { it.isNotEmpty() }?.let { cover ->
-                    runCatching { FileTools.detectImage(cover) }.getOrNull()?.let { type ->
-                        putStored(zip, "OEBPS/images/cover.${type.extension}", cover)
-                    }
-                }
+                coverType?.let { putStored(zip, "OEBPS/images/cover.${it.extension}", book.cover) }
                 imagesByUrl.values.forEach { image ->
-                    putStored(zip, "OEBPS/${image.href}", image.bytes)
+                    checkActive()
+                    val length = image.file.length()
+                    zip.putNextEntry(ZipEntry("OEBPS/${image.href}").apply {
+                        method = ZipEntry.STORED
+                        size = length
+                        compressedSize = length
+                        crc = image.crc
+                    })
+                    image.file.inputStream().use { it.copyTo(zip, bufferSize = 64 * 1024) }
+                    zip.closeEntry()
                 }
                 sections.forEach { section ->
                     section.volume?.let { volume ->
                         putText(zip, "OEBPS/${volume.href}", volumeXhtml(volume))
                     }
                     section.chapters.forEach { chapter ->
-                        putText(zip, "OEBPS/${chapter.href}", chapterXhtml(chapter))
+                        checkActive()
+                        putText(zip, "OEBPS/${chapter.href}", chapterXhtml(chapter, imagesByUrl))
                     }
                 }
                 putText(zip, "OEBPS/nav.xhtml", navigationXhtml(book, sections))
                 putText(zip, "OEBPS/toc.ncx", ncx(book, identifier, sections))
-                putText(zip, "OEBPS/content.opf", packageDocument(book, identifier, sections, imagesByUrl.values))
+                putText(zip, "OEBPS/content.opf", packageDocument(book, identifier, sections, imagesByUrl.values, coverType))
             }
-            if (destination.exists()) check(destination.delete()) { "无法替换旧 EPUB" }
-            check(temporary.renameTo(destination)) { "无法保存 EPUB" }
+            checkActive()
+            if (imageCache != null) {
+                val map = JSONObject()
+                imagesByUrl.forEach { (url, asset) ->
+                    if (imageCache != spool) FileTools.replaceFile(asset.file, File(imageCache, asset.file.name))
+                    map.put(url, asset.file.name)
+                }
+                JsonFiles.write(File(imageCache.parentFile, ".${imageCache.name}.urlmap.json"), map)
+            }
+            // Same-directory rename replaces the destination atomically on the
+            // supported filesystems. Deleting first could lose a valid EPUB if
+            // the final rename failed. File.renameTo also keeps this writer
+            // usable in JVM tests where android.system.Os is not mocked.
+            checkActive()
+            FileTools.replaceFile(temporary, destination)
         } finally {
             if (temporary.exists()) temporary.delete()
         }
-        return Result(chapters.size, imagesByUrl.size)
+        return result
     }
 
-    private fun readUrlMap(file: File?): Map<String, String> {
-        val json = file?.let(JsonFiles::readObject) ?: return emptyMap()
+    private fun stageImages(
+        urls: Set<String>, previous: File?, previousOutput: File?, spool: File, checkActive: () -> Unit,
+    ): Map<String, ImageAsset> {
+        if (urls.isEmpty()) return emptyMap()
+        FileTools.ensureDirectory(spool)
+        val cached = readUrlMap(previous, previousOutput)
+        val assets = linkedMapOf<String, ImageAsset>()
+        val pool = Executors.newFixedThreadPool(minOf(IMAGE_FETCH_THREADS, urls.size))
+        try {
+            // Bound both the pending futures and the retained byte arrays.
+            for (batch in urls.chunked(IMAGE_FETCH_THREADS)) {
+                checkActive()
+                val tasks = batch.map { url -> Callable { fetchImage(url, previous, cached) } }
+                for (future in pool.invokeAll(tasks)) {
+                    val image = future.get() ?: continue
+                    val id = "img_${assets.size}"
+                    val file = File(spool, "$id.${image.type.extension}")
+                    file.writeBytes(image.bytes)
+                    val crc = CRC32().apply { update(image.bytes) }.value
+                    assets[image.url] = ImageAsset(id, "images/${file.name}", image.type.mime, file, crc)
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        return assets
+    }
+
+    private data class CachedImage(val name: String, val expected: String?)
+
+    private fun readUrlMap(previous: File?, output: File?): Map<String, CachedImage> {
+        if (previous == null) return emptyMap()
+        val file = File(previous.parentFile, ".${previous.name}.urlmap.json")
+        val raw = FileTools.readCachedText(file) ?: return emptyMap()
+        val marker = output?.let { FileTools.publicationInfo(it, previous.name) }
+        if (marker != null && marker.exists()) {
+            val info = JsonFiles.readObject(marker) ?: return emptyMap()
+            if (info.has("urlmap_sha256") && info.opt("urlmap_sha256") != FileTools.sha256(raw)) return emptyMap()
+        }
+        val json = try { JSONObject(raw) } catch (_: org.json.JSONException) { return emptyMap() }
+        val index = output?.let { EpubChapters.local(it, previous.name) }
+        val numbered = Regex("""img_([0-9]+)\.[^.]+""")
         return buildMap {
             json.keys().forEach { key ->
                 val name = json.optString(key).trim()
                 if (name.isNotEmpty() && '/' !in name && '\\' !in name && name != "." && name != "..") {
-                    put(key, name)
+                    val expected = if (index?.illustrationsKnown == true) {
+                        val at = numbered.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
+                        index.illustrations.getOrNull(at) ?: return@forEach
+                    } else null
+                    put(key, CachedImage(name, expected))
                 }
             }
         }
@@ -202,25 +267,29 @@ class EpubWriter(
     private fun fetchImage(
         url: String,
         imageCache: File?,
-        cachedUrlMap: Map<String, String>,
+        cachedUrlMap: Map<String, CachedImage>,
     ): FetchedImage? {
+        if (url.isBlank()) return null
         if (imageCache != null) {
-            val cachedName = cachedUrlMap[url]
-            if (cachedName != null) {
-                val cachedFile = File(imageCache, cachedName)
+            val cached = cachedUrlMap[url]
+            if (cached != null) {
+                val cachedFile = File(imageCache, cached.name)
                 if (cachedFile.isFile && !FileTools.isSymbolicLink(cachedFile)) {
-                    val bytes = runCatching { cachedFile.readBytes() }.getOrNull()
+                    val bytes = runCatching {
+                        cachedFile.inputStream().use { readImageBytes(it, cachedFile.length()) }
+                    }.getOrNull()
                     if (bytes != null && bytes.isNotEmpty()) {
                         val type = runCatching { FileTools.detectImage(bytes) }.getOrNull()
-                        if (type != null) {
-                            return FetchedImage(url, bytes, type, cachedFile)
+                        if (type != null && (cached.expected == null ||
+                                cached.expected == "${bytes.size}:${CRC32().apply { update(bytes) }.value}")) {
+                            return FetchedImage(url, bytes, type)
                         }
                     }
                 }
             }
         }
         val bytes = try {
-            web.getBytes(url)
+            download(url)
         } catch (_: Exception) {
             return null
         }
@@ -230,17 +299,15 @@ class EpubWriter(
         } catch (_: Exception) {
             return null
         }
-        return FetchedImage(url, bytes, type, cachedFile = null)
+        return FetchedImage(url, bytes, type)
     }
 
     private fun extractImageUrls(raw: String): List<String> {
         if (!raw.contains("<img", ignoreCase = true) && !raw.contains("<Book")) {
             return emptyList()
         }
-        val document = Jsoup.parseBodyFragment(replaceBookTags(raw))
-        return document.select("img[src]").mapNotNull { image ->
-            image.attr("src").trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
-        }.distinct()
+        val document = parseChapterBody(raw)
+        return document.select("img").map { it.attr("src").trim() }.distinct()
     }
 
     private fun chapterBody(
@@ -248,133 +315,92 @@ class EpubWriter(
         raw: String,
         images: Map<String, ImageAsset>,
     ): String {
-        if ('<' !in raw) {
+        if ('<' !in raw && '&' !in raw) {
             val markup = raw.lines().map(String::trim).filter(String::isNotEmpty)
-                .joinToString("") { "<p>${escape(it)}</p>" }
-            return "<h1>${escape(title)}</h1>$markup"
+                .joinToString("") { "<p>${escapeXml(it)}</p>" }
+            return "<h1>${escapeXml(title)}</h1>$markup"
         }
-        val document = Jsoup.parseBodyFragment(replaceBookTags(raw))
+        val document = parseChapterBody(raw)
         document.outputSettings()
+            .prettyPrint(false)
             .syntax(Document.OutputSettings.Syntax.xml)
             .escapeMode(Entities.EscapeMode.xhtml)
             .charset(StandardCharsets.UTF_8)
-        document.select("script,style,iframe,object,embed").remove()
-        document.select("span").unwrap()
         document.select("img").forEach { image ->
             val source = image.attr("src").trim()
             val asset = images[source]
             if (asset == null) {
-                image.remove()
+                image.replaceWith(TextNode("【插图暂缺】"))
             } else {
-                image.attr("src", "../${asset.href}")
-                image.removeAttr("srcset")
-                image.removeAttr("onerror")
-                image.attr("alt", image.attr("alt").ifBlank { "插图" })
+                val alt = image.attr("alt").ifBlank { "插图" }
+                image.clearAttributes().attr("src", "../${asset.href}").attr("alt", alt)
             }
         }
 
         val body = document.body()
-        val hasBlockMarkup = body.select("p,div,section,blockquote,h1,h2,h3,h4,h5,h6,ul,ol,table,img").isNotEmpty()
-        val markup = if (hasBlockMarkup) {
-            body.html()
-        } else {
-            raw.lines().map(String::trim).filter(String::isNotEmpty)
-                .joinToString("") { "<p>${escape(it)}</p>" }
-        }
-        return "<h1>${escape(title)}</h1>$markup"
-    }
-
-    private fun replaceBookTags(raw: String): String {
-        val output = StringBuilder(raw.length)
-        var cursor = 0
-        while (cursor < raw.length) {
-            val start = raw.indexOf("<Book", cursor)
-            if (start < 0) {
-                output.append(raw, cursor, raw.length)
-                break
-            }
-            output.append(raw, cursor, start)
-            var jsonStart = start + "<Book".length
-            while (jsonStart < raw.length && raw[jsonStart].isWhitespace()) jsonStart += 1
-            if (jsonStart >= raw.length || raw[jsonStart] != '{') {
-                output.append("<Book")
-                cursor = start + "<Book".length
-                continue
-            }
-            val jsonEnd = findJsonObjectEnd(raw, jsonStart)
-            if (jsonEnd < 0) {
-                output.append(raw, start, raw.length)
-                break
-            }
-            var tagEnd = jsonEnd + 1
-            while (tagEnd < raw.length && raw[tagEnd].isWhitespace()) tagEnd += 1
-            if (tagEnd >= raw.length || raw[tagEnd] != '>') {
-                output.append(raw, start, jsonEnd + 1)
-                cursor = jsonEnd + 1
-                continue
-            }
-            val data = runCatching {
-                JSONObject(raw.substring(jsonStart, jsonEnd + 1))
-            }.getOrNull()
-            if (data == null) {
-                output.append(raw, start, tagEnd + 1)
-            } else {
-                output.append("此为作者推书，书名：")
-                    .append(data.optString("book_name"))
-                    .append("，ID：")
-                    .append(data.optString("book_id"))
-            }
-            cursor = tagEnd + 1
-        }
-        return output.toString()
-    }
-
-    private fun findJsonObjectEnd(value: String, start: Int): Int {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (index in start until value.length) {
-            val character = value[index]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    character == 92.toChar() -> escaped = true
-                    character == '\"' -> inString = false
+        // A single inline image should not collapse the surrounding plain lines.
+        // Existing block markup stays intact. Newlines inside it get explicit breaks.
+        for (element in body.getAllElements()) {
+            if (element.normalName() == "img") continue
+            // Source attributes are not necessarily valid XML names or namespaces.
+            element.clearAttributes()
+            if (element === body || element.normalName() == "pre") continue
+            for (node in element.textNodes()) {
+                val lines = node.wholeText.lines().filter { it.isNotBlank() }
+                if (lines.size <= 1) continue
+                lines.forEachIndexed { index, line ->
+                    if (index > 0) node.before(Element("br"))
+                    node.before(TextNode(line.trim()))
                 }
-                continue
+                node.remove()
             }
-            when (character) {
-                '\"' -> inString = true
-                '{' -> depth += 1
-                '}' -> {
-                    depth -= 1
-                    if (depth == 0) return index
-                    if (depth < 0) return -1
+        }
+        val markup = buildString {
+            val paragraph = StringBuilder()
+            fun flush() {
+                if (paragraph.isNotBlank()) append("<p>").append(paragraph.toString().trim()).append("</p>")
+                paragraph.clear()
+            }
+            for (node in body.childNodes()) {
+                when (node) {
+                    is TextNode -> node.wholeText.lineSequence().forEachIndexed { index, line ->
+                        if (index > 0) flush()
+                        paragraph.append(escapeXml(line))
+                    }
+                    is Element -> when {
+                        node.normalName() == "br" -> flush()
+                        node.isBlock || node.normalName() == "img" -> {
+                            flush()
+                            append(node.outerHtml())
+                        }
+                        else -> paragraph.append(node.outerHtml())
+                    }
                 }
             }
+            flush()
         }
-        return -1
+        return "<h1>${escapeXml(title)}</h1>$markup"
     }
 
-    private fun chapterXhtml(chapter: ChapterAsset): String = xmlHeader() + """
+    private fun chapterXhtml(chapter: ChapterAsset, images: Map<String, ImageAsset>): String = xmlHeader() + """
         <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
           <head>
-            <title>${escape(chapter.title)}</title>
+            <title>${escapeXml(chapter.title)}</title>
             <link rel="stylesheet" type="text/css" href="../styles/book.css"/>
           </head>
-          <body>${chapter.body}</body>
+          <body>${chapterBody(chapter.title, chapter.content, images)}</body>
         </html>
     """.trimIndent()
 
     private fun volumeXhtml(volume: VolumeAsset): String = xmlHeader() + """
         <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
           <head>
-            <title>${escape(volume.title)}</title>
+            <title>${escapeXml(volume.title)}</title>
             <link rel="stylesheet" type="text/css" href="../styles/book.css"/>
           </head>
           <body>
             <section class="volume-title">
-              <h1>${escape(volume.title)}</h1>
+              <h1>${escapeXml(volume.title)}</h1>
             </section>
           </body>
         </html>
@@ -387,16 +413,16 @@ class EpubWriter(
                 val volume = section.volume
                 if (volume != null) {
                     append("<li><a href=\"").append(volume.href).append("\">")
-                        .append(escape(volume.title)).append("</a><ol>")
+                        .append(escapeXml(volume.title)).append("</a><ol>")
                     section.chapters.forEach { chapter ->
                         append("<li><a href=\"").append(chapter.href).append("\">")
-                            .append(escape(chapter.title)).append("</a></li>")
+                            .append(escapeXml(chapter.title)).append("</a></li>")
                     }
                     append("</ol></li>")
                 } else {
                     section.chapters.forEach { chapter ->
                         append("<li><a href=\"").append(chapter.href).append("\">")
-                            .append(escape(chapter.title)).append("</a></li>")
+                            .append(escapeXml(chapter.title)).append("</a></li>")
                     }
                 }
             }
@@ -404,7 +430,7 @@ class EpubWriter(
         }
         return xmlHeader() + """
             <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN">
-              <head><title>${escape(book.name)}</title></head>
+              <head><title>${escapeXml(book.name)}</title></head>
               <body><nav epub:type="toc" id="toc"><h1>目录</h1>$list</nav></body>
             </html>
         """.trimIndent()
@@ -418,12 +444,12 @@ class EpubWriter(
                 if (volume != null) {
                     playOrder += 1
                     append("<navPoint id=\"navPoint-$playOrder\" playOrder=\"$playOrder\">")
-                        .append("<navLabel><text>").append(escape(volume.title)).append("</text></navLabel>")
+                        .append("<navLabel><text>").append(escapeXml(volume.title)).append("</text></navLabel>")
                         .append("<content src=\"").append(volume.href).append("\"/>")
                     section.chapters.forEach { chapter ->
                         playOrder += 1
                         append("<navPoint id=\"navPoint-$playOrder\" playOrder=\"$playOrder\">")
-                            .append("<navLabel><text>").append(escape(chapter.title)).append("</text></navLabel>")
+                            .append("<navLabel><text>").append(escapeXml(chapter.title)).append("</text></navLabel>")
                             .append("<content src=\"").append(chapter.href).append("\"/>")
                             .append("</navPoint>")
                     }
@@ -432,7 +458,7 @@ class EpubWriter(
                     section.chapters.forEach { chapter ->
                         playOrder += 1
                         append("<navPoint id=\"navPoint-$playOrder\" playOrder=\"$playOrder\">")
-                            .append("<navLabel><text>").append(escape(chapter.title)).append("</text></navLabel>")
+                            .append("<navLabel><text>").append(escapeXml(chapter.title)).append("</text></navLabel>")
                             .append("<content src=\"").append(chapter.href).append("\"/>")
                             .append("</navPoint>")
                     }
@@ -441,8 +467,8 @@ class EpubWriter(
         }
         return xmlHeader() + """
             <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-              <head><meta name="dtb:uid" content="${escape(identifier)}"/></head>
-              <docTitle><text>${escape(book.name)}</text></docTitle>
+              <head><meta name="dtb:uid" content="${escapeXml(identifier)}"/></head>
+              <docTitle><text>${escapeXml(book.name)}</text></docTitle>
               <navMap>$points</navMap>
             </ncx>
         """.trimIndent()
@@ -453,9 +479,8 @@ class EpubWriter(
         identifier: String,
         sections: List<Section>,
         images: Collection<ImageAsset>,
+        coverType: FileTools.ImageType?,
     ): String {
-        val coverType = book.cover.takeIf { it.isNotEmpty() }
-            ?.let { runCatching { FileTools.detectImage(it) }.getOrNull() }
         val manifest = buildString {
             append("<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>")
             append("<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>")
@@ -488,9 +513,9 @@ class EpubWriter(
         return xmlHeader() + """
             <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" xml:lang="zh-CN">
               <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-                <dc:identifier id="book-id">${escape(identifier)}</dc:identifier>
-                <dc:title>${escape(book.name)}</dc:title>
-                <dc:creator>${escape(book.author)}</dc:creator>
+                <dc:identifier id="book-id">${escapeXml(identifier)}</dc:identifier>
+                <dc:title>${escapeXml(book.name)}</dc:title>
+                <dc:creator>${escapeXml(book.author)}</dc:creator>
                 <dc:language>zh-CN</dc:language>
                 <meta property="dcterms:modified">2000-01-01T00:00:00Z</meta>
               </metadata>
@@ -530,7 +555,7 @@ class EpubWriter(
     }
 
     private fun putText(zip: ZipOutputStream, name: String, text: String) =
-        putBytes(zip, name, text.toByteArray(StandardCharsets.UTF_8))
+        putBytes(zip, name, XML_ILLEGAL.replace(text, "").toByteArray(StandardCharsets.UTF_8))
 
     private fun putBytes(zip: ZipOutputStream, name: String, bytes: ByteArray) {
         zip.putNextEntry(ZipEntry(name))
@@ -538,17 +563,10 @@ class EpubWriter(
         zip.closeEntry()
     }
 
-    private fun escape(value: String): String = value
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&apos;")
-
     private fun xmlHeader(): String = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 
     companion object {
-        private const val IMAGE_FETCH_THREADS = 4
+        private const val IMAGE_FETCH_THREADS = 2
         private const val ZIP_BUFFER_SIZE = 64 * 1024
     }
 }

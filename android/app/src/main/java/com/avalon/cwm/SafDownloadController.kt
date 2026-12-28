@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import com.avalon.cwm.backend.core.FileTools
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -12,6 +13,20 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.Executors
+
+internal fun versionedDownloadPath(name: String, versions: JSONObject): String {
+    val version = versions.opt(name) as? String
+    require(version != null && version.matches(Regex("[0-9a-f]{64}"))) { "请刷新后重新选择成品" }
+    val encoded = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+    return "/download/$encoded?version=$version"
+}
+
+internal fun archiveRequest(names: List<String>, options: JSONObject): JSONObject =
+    JSONObject().put("names", JSONArray(names))
+        .put("options", JSONObject()
+            .put("chapters", options.optBoolean("chapters"))
+            .put("images", options.optBoolean("images")))
+        .put("expected_versions", options.getJSONObject("expected_versions"))
 
 class SafDownloadController(
     context: Context,
@@ -28,17 +43,22 @@ class SafDownloadController(
     }
     private val baseUrl = URL("http://127.0.0.1:8080/")
 
-    fun downloadOutputs(treeUri: Uri, namesJson: String, optionsJson: String) {
+    internal fun downloadOutputs(treeUri: Uri, request: PendingNativeDownload) {
         worker.execute {
+            val savedNames = mutableListOf<String>()
+            var names = emptyList<String>()
             try {
-                val names = parseNames(namesJson)
-                val options = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
+                names = parseNames(requireNotNull(request.namesJson))
+                val options = request.options
                 require(names.isNotEmpty()) { "未选择要下载的文件" }
-                onEvent(JSONObject().put("type", "started").put("count", names.size).put("batch", true))
+                val versions = requireNotNull(options.optJSONObject("expected_versions")) { "请刷新后重新选择成品" }
+                onEvent(request.event("started").put("count", names.size))
                 val tree = requireWritableTree(treeUri)
                 val existingNames = queryExistingNames(treeUri)
+                var missing: JSONArray? = null
                 val saved = if (options.optBoolean("chapters") || options.optBoolean("images")) {
                     val prepared = prepareArchive(names, options)
+                    missing = prepared.optJSONArray("optional_missing")
                     val filename = prepared.optString("filename", "cwm-outputs.zip")
                     listOf(saveUrl(tree, existingNames, prepared.getString("url"), filename, "application/zip"))
                         .also { runCatching { confirmPrepared(prepared.getString("url")) } }
@@ -47,25 +67,24 @@ class SafDownloadController(
                         saveUrl(
                             tree,
                             existingNames,
-                            "/download/${encodePathSegment(name)}",
+                            versionedDownloadPath(name, versions),
                             name,
                             mimeForName(name),
-                        )
+                        ).also { savedNames += name }
                     }
                 }
                 onEvent(
-                    JSONObject()
-                        .put("type", "completed")
+                    request.event("completed")
                         .put("files", JSONArray(saved))
-                        .put("batch", true)
+                        .put("optional_missing", missing ?: JSONArray())
                         .put("clear_selection", true)
                         .put("directory", directoryLabel(tree)),
                 )
             } catch (error: Throwable) {
                 onEvent(
-                    JSONObject()
-                        .put("type", "error")
-                        .put("batch", true)
+                    request.event("error")
+                        .put("saved_names", JSONArray(savedNames))
+                        .put("failed_names", JSONArray(names - savedNames.toSet()))
                         .put("error", error.message?.take(1_000) ?: error.javaClass.simpleName),
                 )
             }
@@ -140,7 +159,7 @@ class SafDownloadController(
     }.getOrNull()
 
     private fun prepareArchive(names: List<String>, options: JSONObject): JSONObject {
-        val payload = JSONObject().put("names", JSONArray(names)).put("options", options)
+        val payload = archiveRequest(names, options)
         val connection = open("/api/outputs/download/prepare", "POST")
         return try {
             val bytes = payload.toString().toByteArray(Charsets.UTF_8)
@@ -166,18 +185,19 @@ class SafDownloadController(
             try {
                 onEvent(JSONObject().put("type", "started").put("count", 1).put("batch", false))
                 val connection = open(url, "GET")
-                val bytes = try {
-                    if (connection.responseCode !in 200..299) {
+                val cover = try {
+                    connection.setRequestProperty("Accept-Encoding", "identity")
+                    if (connection.responseCode != 200) {
                         error("封面下载失败：HTTP ${connection.responseCode}")
                     }
-                    connection.inputStream.use { it.readBytes() }
+                    val size = connection.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                    connection.inputStream.use { ImageSniffer.read(it, size) }
                 } finally {
                     connection.disconnect()
                 }
-                require(bytes.isNotEmpty()) { "封面内容为空" }
                 val tree = requireWritableTree(treeUri)
                 val existingNames = queryExistingNames(treeUri)
-                val saved = saveBytes(tree, existingNames, baseName, bytes)
+                val saved = saveBytes(tree, existingNames, baseName, cover)
                 onEvent(
                     JSONObject()
                         .put("type", "completed")
@@ -201,13 +221,13 @@ class SafDownloadController(
         tree: DocumentFile,
         existingNames: MutableSet<String>?,
         requestedName: String,
-        bytes: ByteArray,
+        cover: ImageSniffer.Cover,
     ): String {
-        val type = ImageSniffer.sniff(bytes)
-        val safeBase = requestedName.replace('/', ' ').replace(92.toChar(), ' ').trim()
+        val (type, bytes) = cover
+        val safeBase = FileTools.sanitizeName(requestedName)
             .ifBlank { "封面" }
         val targetName = uniqueName(tree, "$safeBase.${type.extension}", existingNames)
-        val target = tree.createFile(type.mimeType, targetName)
+        val target = tree.createFile(type.mime, targetName)
             ?: error("无法在所选目录创建文件")
         try {
             appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
@@ -235,23 +255,33 @@ class SafDownloadController(
         val targetName = uniqueName(tree, safeName, existingNames)
         val target = tree.createFile(mimeType, targetName)
             ?: error("无法在所选目录创建文件")
-        val connection = open(relativeUrl, "GET")
         try {
-            if (connection.responseCode !in 200..299) {
-                error("下载请求失败：HTTP ${connection.responseCode}")
+            val connection = open(relativeUrl, "GET")
+            try {
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                if (connection.responseCode == 409 || connection.responseCode == 404) {
+                    val message = runCatching { JSONObject(readResponse(connection)).getString("error") }
+                        .getOrDefault("成品已变化或不存在，请重新选择")
+                    error("$requestedName：$message")
+                }
+                if (connection.responseCode != 200) {
+                    error("下载请求失败：HTTP ${connection.responseCode}")
+                }
+                val expected = connection.getHeaderField("Content-Length")?.toLongOrNull()
+                appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
+                    val copied = connection.inputStream.use { input -> input.copyTo(output, bufferSize = STREAM_BUFFER_SIZE) }
+                    check(expected == null || copied == expected) { "下载内容不完整，请重试" }
+                    output.flush()
+                } ?: error("无法写入所选目录")
+            } finally {
+                connection.disconnect()
             }
-            appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
-                connection.inputStream.use { input -> input.copyTo(output, bufferSize = STREAM_BUFFER_SIZE) }
-                output.flush()
-            } ?: error("无法写入所选目录")
             val finalName = target.name ?: targetName
             existingNames?.add(finalName)
             return finalName
         } catch (error: Throwable) {
             target.delete()
             throw error
-        } finally {
-            connection.disconnect()
         }
     }
 
@@ -290,6 +320,9 @@ class SafDownloadController(
             connectTimeout = 15_000
             readTimeout = 120_000
             useCaches = false
+            // An expired session may redirect to the login page. Never save its
+            // final 200 HTML response as the requested book.
+            instanceFollowRedirects = false
             setRequestProperty("X-CWM-Native-Token", nativeToken)
         }
     }
@@ -333,9 +366,6 @@ class SafDownloadController(
             }
         }
     }
-
-    private fun encodePathSegment(value: String): String =
-        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun mimeForName(name: String): String = when (
         name.substringAfterLast('.', "").lowercase(Locale.ROOT)

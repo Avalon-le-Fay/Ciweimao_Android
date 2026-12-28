@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 import sys
 import zipfile
@@ -14,8 +15,10 @@ PT_LOAD = 1
 
 
 def elf_issues(name: str, data: bytes) -> tuple[bool, list[str]]:
+    # 其他 ABI 或资源文件仍按实际 ELF 类型筛选。声明为 arm64 的库损坏时必须报告。
+    expected = name.startswith("lib/arm64-v8a/")
     if len(data) < 64 or data[:4] != b"\x7fELF":
-        return False, []
+        return False, [f"{name}: 缺少有效的 ELF64 文件头"] if expected else []
 
     elf_class = data[4]
     byte_order = data[5]
@@ -24,49 +27,47 @@ def elf_issues(name: str, data: bytes) -> tuple[bool, list[str]]:
     elif byte_order == 2:
         endian = ">"
     else:
-        return False, [f"{name}: ELF 字节序无效"]
+        return False, [f"{name}: ELF 字节序无效"] if expected else []
 
     machine = struct.unpack_from(endian + "H", data, 18)[0]
     if machine != EM_AARCH64:
-        return False, []
+        return False, [f"{name}: ELF 机器类型不是 AArch64"] if expected else []
 
-    if elf_class == 2:  # ELF64
-        phoff = struct.unpack_from(endian + "Q", data, 32)[0]
-        phentsize = struct.unpack_from(endian + "H", data, 54)[0]
-        phnum = struct.unpack_from(endian + "H", data, 56)[0]
-        align_offset = 48
-        offset_offset = 8
-        vaddr_offset = 16
-        word_format = "Q"
-    elif elf_class == 1:  # ELF32（理论上不会是 AArch64）
-        phoff = struct.unpack_from(endian + "I", data, 28)[0]
-        phentsize = struct.unpack_from(endian + "H", data, 42)[0]
-        phnum = struct.unpack_from(endian + "H", data, 44)[0]
-        align_offset = 28
-        offset_offset = 4
-        vaddr_offset = 8
-        word_format = "I"
-    else:
-        return True, [f"{name}: 未知 ELF class {elf_class}"]
+    if expected and byte_order != 1:
+        return True, [f"{name}: Android arm64 需要小端字节序"]
+    if elf_class != 2:
+        return True, [f"{name}: AArch64 库必须为 ELF64"]
+    elf_type, _, version = struct.unpack_from(endian + "HHI", data, 16)
+    if elf_type != 3 or data[6] != 1 or version != 1:
+        return True, [f"{name}: ELF64 共享库类型或版本无效"]
+    phoff = struct.unpack_from(endian + "Q", data, 32)[0]
+    ehsize, phentsize, phnum = struct.unpack_from(endian + "HHH", data, 52)
+    if ehsize != 64 or phoff < ehsize or phentsize != 56:
+        return True, [f"{name}: ELF64 程序头位置或大小无效"]
+    if phoff + phnum * phentsize > len(data):
+        return True, [f"{name}: 程序头被截断"]
 
     problems: list[str] = []
     load_count = 0
     for index in range(phnum):
         base = phoff + index * phentsize
-        if base + phentsize > len(data):
-            problems.append(f"{name}: 程序头被截断")
-            break
         p_type = struct.unpack_from(endian + "I", data, base)[0]
+        p_offset, p_vaddr = struct.unpack_from(endian + "QQ", data, base + 8)
+        p_filesz, p_memsz, p_align = struct.unpack_from(endian + "QQQ", data, base + 32)
+        if p_filesz and p_offset + p_filesz > len(data):
+            problems.append(f"{name}: ELF64 段 {index} 被截断")
         if p_type != PT_LOAD:
             continue
-        load_count += 1
-        p_offset = struct.unpack_from(endian + word_format, data, base + offset_offset)[0]
-        p_vaddr = struct.unpack_from(endian + word_format, data, base + vaddr_offset)[0]
-        p_align = struct.unpack_from(endian + word_format, data, base + align_offset)[0]
+        if p_filesz > p_memsz:
+            problems.append(f"{name}: PT_LOAD[{index}] 超过内存范围")
+        if p_filesz:
+            load_count += 1
         if p_align < PAGE_SIZE:
             problems.append(
                 f"{name}: PT_LOAD[{index}] p_align=0x{p_align:x}，小于 0x4000"
             )
+        elif p_align & (p_align - 1):
+            problems.append(f"{name}: PT_LOAD[{index}] p_align 必须为 2 的幂")
         if p_offset % PAGE_SIZE != p_vaddr % PAGE_SIZE:
             problems.append(
                 f"{name}: PT_LOAD[{index}] offset/vaddr 不满足 16 KB 同余对齐"
@@ -75,6 +76,26 @@ def elf_issues(name: str, data: bytes) -> tuple[bool, list[str]]:
     if load_count == 0:
         problems.append(f"{name}: 没有 PT_LOAD 段")
     return True, problems
+
+
+def arm32_issues(name: str, data: bytes) -> list[str]:
+    if (len(data) < 52 or data[:7] != b"\x7fELF\x01\x01\x01"
+            or struct.unpack_from("<HH", data, 16) != (3, 40)):
+        return [f"{name}: ARM ELF32 共享库文件头无效"]
+    phoff = struct.unpack_from("<I", data, 28)[0]
+    ehsize, phentsize, phnum = struct.unpack_from("<HHH", data, 40)
+    if ehsize != 52 or phoff < ehsize or phentsize != 32 or phoff + phnum * phentsize > len(data):
+        return [f"{name}: ELF32 程序头无效或被截断"]
+    has_load = False
+    for index in range(phnum):
+        kind, offset, _, _, filesz, memsz = struct.unpack_from("<6I", data, phoff + index * phentsize)
+        if filesz and offset + filesz > len(data):
+            return [f"{name}: ELF32 段 {index} 被截断"]
+        if kind == PT_LOAD:
+            if filesz > memsz:
+                return [f"{name}: ELF32 加载段 {index} 超过内存范围"]
+            has_load |= filesz > 0
+    return [] if has_load else [f"{name}: ELF32 没有有效的 PT_LOAD 段"]
 
 
 def local_data_offset(apk_file, info: zipfile.ZipInfo) -> int:
@@ -88,9 +109,33 @@ def local_data_offset(apk_file, info: zipfile.ZipInfo) -> int:
     return info.header_offset + 30 + fields[-2] + fields[-1]
 
 
+def abi_issues(archive: zipfile.ZipFile, variant: str) -> list[str]:
+    expected = {"arm64-v8a"}
+    if variant == "universal":
+        expected.add("armeabi-v7a")
+    required = {"libcurl.so", "libssl.so", "libcrypto.so", "libcwmtransport.so"}
+    present = set()
+    problems = []
+    for entry in archive.infolist():
+        match = re.fullmatch(r"lib/([^/]+)/([^/]+[.]so)", entry.filename)
+        if not match:
+            continue
+        abi, name = match.groups()
+        if abi not in expected or (abi, name) in present:
+            problems.append(f"{entry.filename}: 架构错误或库重复")
+        present.add((abi, name))
+        if abi == "armeabi-v7a":
+            problems.extend(arm32_issues(entry.filename, archive.read(entry)))
+    for abi in sorted(expected):
+        for name in sorted(required):
+            if (abi, name) not in present:
+                problems.append(f"缺少 lib/{abi}/{name}")
+    return problems
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"用法: {Path(sys.argv[0]).name} <apk>")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("arm64-v8a", "universal")):
+        print(f"用法: {Path(sys.argv[0]).name} <apk> [arm64-v8a|universal]")
         return 2
 
     apk = Path(sys.argv[1])
@@ -102,15 +147,17 @@ def main() -> int:
     arm64_count = 0
 
     with apk.open("rb") as raw, zipfile.ZipFile(apk) as archive:
+        if len(sys.argv) == 3:
+            problems.extend(abi_issues(archive, sys.argv[2]))
         for info in archive.infolist():
-            if not info.filename.endswith(".so"):
+            if not info.filename.startswith("lib/arm64-v8a/") or not info.filename.endswith(".so"):
                 continue
             data = archive.read(info)
             is_arm64, current = elf_issues(info.filename, data)
+            problems.extend(current)
             if not is_arm64:
                 continue
             arm64_count += 1
-            problems.extend(current)
 
             if info.filename.startswith("lib/arm64-v8a/"):
                 if info.compress_type != zipfile.ZIP_STORED:
@@ -132,7 +179,7 @@ def main() -> int:
     if problems:
         print("16 KB 兼容性检查发现问题：")
         for problem in problems:
-            print(f"::warning::{problem}")
+            print(f"::error::{problem}")
         return 1
 
     print("16 KB ELF 与 APK 对齐检查通过")

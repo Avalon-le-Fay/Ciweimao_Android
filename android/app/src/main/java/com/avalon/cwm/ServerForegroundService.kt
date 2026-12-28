@@ -22,6 +22,20 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
+internal enum class ServerNotice(val title: String) {
+    STARTING("正在启动本地网页服务"),
+    READY("本地网页服务运行中"),
+    FAILED("本地网页服务启动失败");
+
+    companion object {
+        fun forState(state: EmbeddedServer.State, bound: Boolean) = when {
+            state == EmbeddedServer.State.FAILED -> FAILED
+            state == EmbeddedServer.State.RUNNING && bound -> READY
+            else -> STARTING
+        }
+    }
+}
+
 /**
  * Keeps the in-process Kotlin server available after MainActivity goes to the background.
  *
@@ -78,7 +92,7 @@ class ServerForegroundService : Service() {
             return
         }
         createNotificationChannel()
-        enterForeground(buildNotification(emptyList(), resolving = true))
+        enterForeground(buildNotification(ServerNotice.STARTING, emptyList()))
         EmbeddedServer.ensureStarted(applicationContext)
         registerNetworkUpdates()
         scheduleAddressRefresh(delayMillis = 0)
@@ -129,16 +143,18 @@ class ServerForegroundService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
     }
 
-    private fun buildNotification(lanUrls: List<String>, resolving: Boolean): Notification {
+    private fun buildNotification(notice: ServerNotice, lanUrls: List<String>): Notification {
         val appLabel = applicationInfo.loadLabel(packageManager).toString()
         val lanSummary = when {
-            resolving -> "正在读取…"
+            EmbeddedServer.lanEnabled != true -> "已关闭"
             lanUrls.isEmpty() -> "未连接"
             else -> lanUrls.joinToString("  ") { it.removePrefix("http://") }
         }
-        val addressText = buildString {
-            append("本机 ").append(ServerAddressProvider.LOCAL_URL.removePrefix("http://"))
-            append("\n局域网 ").append(lanSummary)
+        val addressText = when (notice) {
+            ServerNotice.STARTING -> "正在确认本机服务，请稍候"
+            ServerNotice.FAILED -> "打开应用查看启动错误，或点按重试"
+            ServerNotice.READY -> "本机 " + ServerAddressProvider.LOCAL_URL.removePrefix("http://") +
+                "\n局域网 " + lanSummary
         }
 
         val openApp = PendingIntent.getActivity(
@@ -177,18 +193,26 @@ class ServerForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_server_notification)
-            .setContentTitle("本地网页服务运行中")
+            .setContentTitle(notice.title)
             .setContentText(addressText)
             .setSubText(appLabel)
             .setStyle(
                 NotificationCompat.BigTextStyle()
-                    .setBigContentTitle("本地网页服务运行中")
+                    .setBigContentTitle(notice.title)
                     .bigText(addressText)
                     .setSummaryText(appLabel),
             )
             .setContentIntent(openApp)
-            .addAction(R.drawable.ic_server_notification, "打开网页", openBrowser)
-            .addAction(R.drawable.ic_server_notification, "刷新地址", refresh)
+            .apply {
+                when (notice) {
+                    ServerNotice.READY -> {
+                        addAction(R.drawable.ic_server_notification, "打开网页", openBrowser)
+                        addAction(R.drawable.ic_server_notification, "刷新地址", refresh)
+                    }
+                    ServerNotice.FAILED -> addAction(R.drawable.ic_server_notification, "重试", refresh)
+                    ServerNotice.STARTING -> Unit
+                }
+            }
             .setWhen(serviceStartedAt)
             .setShowWhen(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -207,9 +231,15 @@ class ServerForegroundService : Service() {
             pendingRefresh = try {
                 refreshWorker.schedule(
                     {
+                        if (EmbeddedServer.state == EmbeddedServer.State.STARTING) {
+                            EmbeddedServer.probeInstance()?.let { EmbeddedServer.markReady(it) }
+                        }
+                        if (EmbeddedServer.isExplicitlyStopped() || refreshWorker.isShutdown) return@schedule
+                        val notice = ServerNotice.forState(EmbeddedServer.state, EmbeddedServer.instanceId != null)
                         val notification = buildNotification(
-                            ServerAddressProvider.lanUrls(),
-                            resolving = false,
+                            notice,
+                            if (notice == ServerNotice.READY && EmbeddedServer.lanEnabled == true)
+                                ServerAddressProvider.lanUrls() else emptyList(),
                         )
                         try {
                             getSystemService(NotificationManager::class.java)
@@ -218,6 +248,7 @@ class ServerForegroundService : Service() {
                             // Android 13+ may hide notifications when permission is denied.
                             // The foreground service itself remains active.
                         }
+                        if (notice == ServerNotice.STARTING) scheduleAddressRefresh(1000)
                     },
                     delayMillis,
                     TimeUnit.MILLISECONDS,

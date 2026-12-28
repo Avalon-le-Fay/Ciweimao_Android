@@ -1,5 +1,6 @@
 package com.avalon.cwm.backend.server
 
+import com.avalon.cwm.backend.core.FileTools
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -87,6 +88,8 @@ internal class ImageDiskCache(
                 val payload = ByteArray(length).also { input.readFully(it) }
                 require(input.read() == -1)
                 require(MessageDigest.isEqual(digest, checksum(mime, payload)))
+                // Earlier releases labelled unrecognised 200 responses (including HTML) as JPEG.
+                if (mime == "image/jpeg") require(FileTools.detectImage(payload).mime == mime)
                 ImageData(mime, payload)
             }
             entry.file.setLastModified(nextAccess())
@@ -160,11 +163,11 @@ internal class ImageDiskCache(
     }
 
     companion object {
-        private const val MAGIC = 0x43574931 // CWI1
+        private const val MAGIC = 0x43574933 // CWI3 invalidates images cached before frame and dimension validation.
         private val KEY = Regex("[0-9a-f]{64}")
         private val FILE_NAME = Regex("[0-9a-f]{64}\\.img")
         private val MIME_TYPES = setOf(
-            "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/heic", "image/heif",
+            "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/heic", "image/heif", "image/avif",
         )
 
         private fun checksum(mime: String, payload: ByteArray): ByteArray =

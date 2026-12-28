@@ -1,5 +1,6 @@
 package com.avalon.cwm.backend.net
 
+import com.avalon.cwm.backend.server.readImageBytes
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -19,11 +20,11 @@ class WebContentClient(
 
     fun getBytes(url: String): ByteArray {
         require(url.startsWith("https://") || url.startsWith("http://")) { "不支持的 URL" }
-        val request = Request.Builder().url(url).apply {
-        }.build()
+        val request = Request.Builder().url(url).build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            return response.body?.bytes() ?: byteArrayOf()
+            if (response.code != 200) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("下载内容为空")
+            return body.byteStream().use { readImageBytes(it, body.contentLength()) }
         }
     }
 

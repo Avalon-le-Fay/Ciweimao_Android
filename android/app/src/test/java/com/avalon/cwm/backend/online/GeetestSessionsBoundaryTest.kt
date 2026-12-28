@@ -49,6 +49,16 @@ class GeetestSessionsBoundaryTest {
         assertNotNull(sessions.consume("fixture", config, proof(id)))
     }
 
+    @Test fun oldChallengeCannotResumeUnderADifferentLoginRevision() {
+        val sessions = store()
+        val original = config.copy(loginRevision = "original")
+        val id = sessions.begin("fixture", original).getString("session_id")
+        assertThrows(IllegalArgumentException::class.java) {
+            sessions.consume("fixture", config.copy(loginRevision = "later"), proof(id))
+        }
+        assertNotNull(sessions.consume("fixture", original, proof(id)))
+    }
+
     @Test fun expiryStillRejectsAnOtherwiseWellFormedProof() {
         val sessions = store()
         val id = sessions.begin("fixture", config).getString("session_id")

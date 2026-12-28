@@ -186,10 +186,10 @@ class ThemeSwitchElement extends HTMLElement {
     // See https://stackoverflow.com/q/48316611
     toggleTheme(currentTheme) {
         if (currentTheme === THEME_DARK) {
-            localStorage.setItem(THEME_KEY, THEME_LIGHT);
+            cwmStorage.setItem(THEME_KEY, THEME_LIGHT);
             this.animateThemeButtonIconToLight();
         } else /* LIGHT or legacy AUTO */ {
-            localStorage.setItem(THEME_KEY, THEME_DARK);
+            cwmStorage.setItem(THEME_KEY, THEME_DARK);
             this.animateThemeButtonIconToDark();
         }
         updateTheme();
@@ -262,7 +262,7 @@ function updateTheme() {
 }
 
 function getUserThemeSelection() {
-    const userSelection = localStorage.getItem(THEME_KEY);
+    const userSelection = cwmStorage.getItem(THEME_KEY);
     return THEME_VALUES.includes(userSelection) ? userSelection : THEME_DEFAULT;
 }
 

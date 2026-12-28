@@ -59,11 +59,11 @@ internal class GeetestDialog(private val activity: Activity) {
         }
         web.setWebViewClient(object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return if (request?.isForMainFrame == true) handleNavigation(request.url) else true
+                return if (view === verifier && request?.isForMainFrame == true) handleNavigation(request.url) else true
             }
             @Deprecated("Compatibility with older WebView callbacks")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                return handleNavigation(url?.let(Uri::parse))
+                return view !== verifier || handleNavigation(url?.let(Uri::parse))
             }
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val uri = request?.url ?: return denied()
@@ -135,6 +135,10 @@ internal class GeetestDialog(private val activity: Activity) {
         window?.dismiss()
         verifier?.apply { stopLoading(); removeAllViews(); destroy() }
         verifier = null
+    }
+
+    fun dismissIfCurrent(id: String) {
+        if (id.isNotEmpty() && sessionId == id) dismiss()
     }
 
     fun dismiss() {

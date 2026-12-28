@@ -1,0 +1,1347 @@
+'use strict';
+// Exercise the same inline functions as the APK and LAN page. No browser or network is required.
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+
+function source(begin,end) {
+  const start = html.indexOf(begin);
+  const stop = html.indexOf(end,start+begin.length);
+  assert(start>=0 && stop>start, begin+' … '+end);
+  return html.slice(start,stop);
+}
+
+function setup(code,overrides={}) {
+  const nodes = new Map();
+  const $ = key => {
+    if (!nodes.has(key)) nodes.set(key,{
+      style:{}, dataset:{}, value:'', prepend(){}, querySelector(){return null;},
+      events:{},parentNode:{style:{}},classList:{toggle(){}},
+      focus(){},addEventListener(name,callback){this.events[name]=callback;},
+      setAttribute(key,value){this[key]=value;}
+    });
+    return nodes.get(key);
+  };
+  const messages = [];
+  const ctx = vm.createContext({
+    window:{},document:{hidden:false,getElementById:id=>$('#'+id)},
+    $,messages,toast:msg=>messages.push(msg),esc:String,clearTimeout(){},setTimeout(){},
+    outFilter:'all',localBooks:[],loadSources:async()=>true,
+    ...overrides
+  });
+  vm.runInContext(source('const cwmStorage=', '// 原生 APK WebView 的纯表现层标记')+code,ctx);
+  return ctx;
+}
+
+const requestIds=source('const pageId=', 'function postJson(');
+const sourceDetails=source('function sourcePaths(', 'let localTaskRevision=');
+const split=source('function splitPayload()', 'function setImportMode(');
+
+test('Root confirmation submits the original paths once, ignoring other or repeated callbacks',async()=>{
+  let id;
+  const posted=[];
+  const ctx=setup(requestIds+split+
+    source('function nativeRootBridgeAvailable()', '\nif(!nativeRootBridgeAvailable()){'),{
+    window:{CwmAndroid:{confirmRootImport:value=>{id=value;}}},
+    api:async (url,request)=>{posted.push([url,JSON.parse(request.body)]);return {ok:true};},
+    finishCacheImport:async()=>{}
+  });
+  const paths = dir => ['db','books','keys'].forEach(key=>{
+    ctx.$('#split-'+key+'-input').value=dir+'/'+key;
+  });
+  paths('/A');
+  const importing=ctx.$('#btn-root-import').onclick();
+  assert.ok(id);
+  paths('/B');
+  await ctx.window.cwmConfirmRootImport('wrong','');
+  assert.equal(posted.length,0);
+  await ctx.window.cwmConfirmRootImport(id,'');
+  await ctx.window.cwmConfirmRootImport(id,'');
+  await importing;
+  assert.deepEqual(posted,[['/api/root_import',{db_path:'/A/db',books_path:'/A/books',keys_path:'/A/keys'}]]);
+  const cancel=ctx.$('#btn-root-import').onclick();
+  await ctx.window.cwmConfirmRootImport(id,'取消');
+  await cancel;
+  assert.equal(posted.length,1);
+  assert.equal(ctx.$('#btn-root-import').disabled,false);
+});
+
+test('a probe of A cannot import path B',async()=>{
+  let posts=0;
+  const ctx=setup(sourceDetails+split+source('function renderSplitProbe(', 'function nativeRootBridgeAvailable('),{
+    splitSourceCard:()=>'/A/db',api:()=>{posts++;},finishCacheImport:async()=>{}
+  });
+  ctx.$('#split-db-input').value='/A/db';
+  ctx.renderSplitProbe({resolved:{database:'/A/db',books:'/A/books',keys:'/A/keys'}},ctx.splitPayload());
+  ctx.$('#split-db-input').value='/B/db';
+  await ctx.$('#btn-import-split-result').onclick();
+  assert.equal(ctx.$('#split-result').innerHTML,'');
+  assert.equal(posts,0);
+});
+
+test('a changed cache revision invalidates confirmation even if the same ID remains',async()=>{
+  const requests=[];
+  let confirm;
+  const ctx=setup(sourceDetails+source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick="),{
+    cacheRevision:'rev1',cacheSourceDelete:false,stateRequestId:0,selected:new Set(['12']),
+    confirmDialog:opts=>new Promise(resolve=>{confirm=resolve;ctx.dialog=opts;}),
+    api:async(url,req)=>{
+      requests.push(JSON.parse(req.body));
+      return {ok:true,deleted:['12'],staged_cleanup_ok:false};
+    },
+    applyLocalLists(){}
+  });
+  const remove=ctx.$('#btn-local-delete').onclick;
+  const old=remove();
+  assert.match(ctx.dialog.messageHtml,/仅删除内部副本/);
+  ctx.cacheRevision='rev2';confirm(true);await old;
+  assert.equal(requests.length,0);
+  const current=remove();
+  confirm(true);await current;
+  assert.deepEqual(requests,[{ids:['12'],cache_revision:'rev2',local_only:true}]);
+  assert.match(ctx.messages.at(-1),/原来源部分暂存/);
+});
+
+const output=source('function outputDownloadUrl(', '// 批量删除');
+const reportOutput=source('function showExportReport(', "$('#btn-out-export').onclick=");
+const files=()=>[{name:'A.txt',version:'a'},{name:'B.epub',version:'b'}];
+test('delete requires the confirmed output versions and leaves a later selection intact',async()=>{
+  let confirm,posted;
+  const ctx=setup(output+source('// 批量删除\n', '// 导出目录与自动清理设置'),{
+    allOutputs:files(),outSel:new Set(['A.txt']),
+    confirmDialog:()=>new Promise(resolve=>{confirm=resolve;}),
+    postJson:async(url,body)=>{posted=JSON.parse(JSON.stringify(body));return {ok:true,deleted:['A.txt'],failed:[]};},
+    renderOut(){},loadState(){}
+  });
+  const remove=ctx.$('#btn-out-delete').onclick;
+  const old=remove();
+  ctx.allOutputs[0].version='a2';confirm(true);await old;
+  assert.equal(posted,undefined);
+  const current=remove();
+  confirm(true);await current;
+  assert.deepEqual(posted,{names:['A.txt'],expected_versions:{'A.txt':'a2'}});
+  ctx.outSel.add('A.txt');
+  ctx.allOutputs[0].version='a3';
+  ctx.finishOutputSelection(posted,['A.txt']);
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+});
+
+test('export uses displayed cleanup and path, preserves failed optional content for retry',async()=>{
+  let body;
+  const ctx=setup(output+source('// 批量导出到已设置目录','// 下载到发起请求的当前设备'),{
+    allOutputs:files(),outSel:new Set(['A.txt','B.epub']),
+    exportCleanupSaving:false,exportDir:'/D',exportAutoCleanup:false,exportOptions:{images:true},
+    renderOut(){},api:async(url,request)=>{
+      body=JSON.parse(request.body);
+      return {ok:true,copied:body.names,dst:'/D',failed:[],optional_missing:['图片/B']};
+    }
+  });
+  await ctx.$('#btn-out-export').onclick();
+  assert.deepEqual(body,{
+    names:['A.txt','B.epub'],expected_versions:{'A.txt':'a','B.epub':'b'},dst:'/D',
+    options:{images:true},expected_auto_cleanup:false,expected_export_dir:'/D'
+  });
+  assert.deepEqual([...ctx.outSel],['B.epub']);
+  assert.match(ctx.messages.at(-1),/图片\/B/);
+});
+
+test('SAF ignores an unrelated reply and only deselects successfully saved files',async()=>{
+  let id,versions;
+  const ctx=setup(output+reportOutput+requestIds+source('let nativeDownload=null;', 'function nativeDownloadBridge(')+
+    source('window.cwmNativeDownloadResult=', 'const nativeDirButton=')+
+    source('async function downloadSelectedOutputsToCurrentDevice()', "$('#btn-out-download').onclick="),{
+    allOutputs:files(),outSel:new Set(['A.txt','B.epub']),exportOptions:{},
+    nativeDownloadBridge:()=>({downloadOutputs(names,opts){id=JSON.parse(opts).request_id;versions=JSON.parse(opts).expected_versions;}}),
+    renderOut(){},mkIcon(){},loadNativeDownloadDirectory(){}
+  });
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  const result=ctx.window.cwmNativeDownloadResult;
+  assert.ok(id);
+  assert.deepEqual(versions,{'A.txt':'a','B.epub':'b'});
+  assert.equal(result({batch:true,type:'completed',request_id:'old',clear_selection:true}),false);
+  assert.equal(ctx.outSel.size,2);
+  result({batch:true,type:'error',request_id:id,saved_names:['B.epub'],failed_names:['A.txt'],error:'no space'});
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+  assert.equal(ctx.$('#btn-out-download').disabled,false);
+  assert.equal(ctx.$('#save-report').hidden,false);
+  assert.match(ctx.$('#save-report-body').textContent,/保存失败\n• A.txt/);
+  assert.match(ctx.$('#save-report-body').textContent,/已保存\n• B.epub/);
+});
+
+test('SMS preserves the selected area for local and international input, including the session key',()=>{
+  const ctx=setup(requestIds+source('let phoneSmsPending=', 'async function submitPhoneSms('),{
+    _ver:()=> '2.9.366',authPayload:p=>p
+  });
+  ctx.$('#phone-sms-consent').checked=true;
+  ctx.$('#code-name').value='+852 12345678';
+  const area=ctx.$('#phone-area');
+  Object.assign(area,{value:'2',selectedIndex:0,options:[{dataset:{code:'852'}}]});
+  const a=ctx.phoneSmsContext();
+  assert.equal(a.payload.phone_number,'2-12345678');
+  ctx.$('#code-name').value='12345678';
+  assert.equal(ctx.phoneSmsContext().key,a.key);
+  area.value='3';ctx.invalidatePhoneSms();
+  assert.notEqual(ctx.phoneSmsContext().key,a.key);
+  area.value='2';ctx.invalidatePhoneSms();
+  assert.equal(ctx.phoneSmsCurrent(a.key),false);
+});
+
+test('a stale shelf cannot replace the current list or survive a failed refresh',async()=>{
+  const calls=[];
+  const ctx=setup(source('let shelfBooks=[],shelfRequestId=', 'const SHELF_RENDER_BATCH=')+
+    'function renderShelf(){record(shelfBooks[0]);}',{
+    authApi:()=>new Promise(resolve=>calls.push(resolve)),record:value=>{ctx.shown=value;},
+    authFailureText:e=>e.message,loginRevision:'A',shelfSearchTimer:null,shelfRenderGeneration:0
+  });
+  const a=ctx.loadShelf();
+  ctx.loginRevision='B';
+  const b=ctx.loadShelf();
+  calls[1]({ok:true,books:['B'],login_revision:'B',warnings:['partial']});await b;
+  calls[0]({ok:true,books:['A'],login_revision:'A'});await a;
+  assert.equal(ctx.shown,'B');
+  assert.equal(ctx.$('#shelf-warning').textContent,'partial');
+  const c=ctx.loadShelf();
+  calls[2]({ok:false,error:'offline'});await c;
+  assert.equal(vm.runInContext('shelfBooks.length',ctx),0);
+  assert.match(ctx.$('#shelf-list').innerHTML,/offline/);
+});
+
+test('wallet separates cookies and tokens, while a missing price never implies free access',()=>{
+  const ctx=setup(source('function showWallet(', 'async function onStatus(')+
+    source('function chapMoney(', 'function cwmCheckMarkup(')+
+    source('function chapterItem(', 'function renderChapterSelection('));
+  ctx.showWallet({hlb:'100',ordinary_hlb:'70',gift_hlb:'30'});
+  assert.equal(ctx.$('#on-hlb').textContent,'70');
+  assert.equal(ctx.$('#on-gift').textContent,'30');
+  ctx.showWallet({hlb:'100'});
+  assert.equal(ctx.$('#on-hlb').textContent,'—');
+  const unknown=ctx.chapterItem({access:'locked',price_unknown:true,unit_hlb:null},1);
+  assert.equal(unknown.label,'价格未知');
+  assert.equal(ctx.chapterGroupPrice([unknown],0),'价格未知');
+  assert.equal(ctx.chapterItem({access:'owned',unit_hlb:'15'},2).label,'已购');
+  assert.equal(ctx.chapterItem({access:'free',unit_hlb:'0'},3).label,'免费');
+});
+
+test('chapter picker binds the displayed login and ignores a different login in the reply',async()=>{
+  let posted,rendered=false;
+  const ctx=setup(source('async function loadChapterTree(', '/* 建树'),{
+    _chapSeq:0,loginRevision:'original',
+    authApi:async(url,request)=>{
+      posted=JSON.parse(request.body);
+      return {ok:true,book_id:'5',login_revision:'new',divisions:[]};
+    },renderAfterOpen(){rendered=true;}
+  });
+  await ctx.loadChapterTree('5');
+  assert.deepEqual(posted,{book_id:'5',login_revision:'original'});
+  assert.equal(rendered,false);
+  assert.match(ctx.$('#chap-list').innerHTML,/登录已变化/);
+});
+
+const verification=source('let _pendingGeetest=', '// 账号登录提交')+
+  source('let downloadVerificationBusy=', '// ===== Download human verification continuation end');
+const verifyTask={task_id:'t',status:'verification',verification:{session_id:'s'}};
+
+test('a LAN browser cannot automatically cancel phone verification',async()=>{
+  let posts=0;
+  const ctx=setup(verification,{authApi:async()=>{posts++;return {ok:true};}});
+  await ctx.handleDownloadVerification([verifyTask]);
+  await ctx.handleDownloadVerification([verifyTask]);
+  assert.equal(posts,0);
+  assert.equal(ctx.messages.length,1);
+  assert.match(ctx.messages[0],/APK/);
+});
+
+test('only an explicit cancellation submits cancel and a second verification can still run',async()=>{
+  const posted=[];
+  let error='极验组件加载失败';
+  const ctx=setup(verification,{
+    authFailureText:e=>e.message,
+    window:{CwmAndroid:{showGeetest(raw){
+      ctx.window.cwmGeetestResult({...JSON.parse(raw),ok:!error,error});
+    }}},
+    authApi:async(url,opts)=>{posted.push(JSON.parse(opts.body));return {ok:true};}
+  });
+  await ctx.handleDownloadVerification([verifyTask]);
+  assert.equal(posted.length,0);
+  error='已取消人机验证';
+  await ctx.handleDownloadVerification([{...verifyTask,verification:{session_id:'s2'}}]);
+  assert.deepEqual(posted[0],{task_id:'t',session_id:'s2',cancel:true});
+  error='';
+  await ctx.handleDownloadVerification([{...verifyTask,verification:{session_id:'s3'}}]);
+  assert.equal(posted[1].geetest.session_id,'s3');
+});
+
+const polling=source('function scheduleOnlinePoll(', '// 面板：渲染所有任务');
+const submit=requestIds+source('const pendingDownloads=', '// ===== 指定章节弹窗');
+function taskPage(overrides){
+  return setup(submit+polling,{
+    pendingOutputSync:new Set(),_outputsSyncedForDoneTasks:new Set(),
+    loginRevision:'r1',onPolling:false,onlinePollTimer:null,onlinePollResume:null,onlineTaskRevision:null,
+    updateDlFab(){},isDlSheetVisible:()=>false,handleDownloadVerification(){},
+    ...overrides
+  });
+}
+
+test('a failed poll uses bounded retries and can be resumed when visible',async()=>{
+  const timers=[];
+  let calls=0;
+  const ctx=taskPage({
+    pollApi:async()=>{if(++calls<3)throw Error('offline');return {tasks:[],running:false};},
+    setTimeout:(fn,ms)=>{timers.push([fn,ms]);return timers.length;}
+  });
+  await ctx.onlinePoll();
+  assert.equal(ctx.onPolling,true);
+  await timers[0][0]();
+  assert.deepEqual(timers.map(t=>t[1]),[700,1400]);
+  ctx.document.hidden=true;
+  await timers[1][0]();
+  assert.equal(calls,2);
+  ctx.document.hidden=false;
+  await ctx.onlinePoll();
+  assert.equal(calls,3);
+  assert.equal(ctx.onPolling,false);
+});
+
+test('a lost enqueue reply is matched by request ID without a second submission',async()=>{
+  const sent=[];
+  let task,reads=0;
+  const ctx=taskPage({
+    fetchJsonWithTimeout:async(url,req)=>{
+      task=JSON.parse(req.body);
+      sent.push(task);
+      throw Error('lost');
+    },
+    pollApi:async()=>{
+      const id=++reads===1?'another':task.request_id;
+      return {tasks:[{task_id:'t',book_id:'42',request_id:id,status:'running'}],running:true};
+    }
+  });
+  await ctx.onlineDownload('42','','Book',['1','3']);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].login_revision,'r1');
+  assert.deepEqual(sent[0].chapter_ids,['1','3']);
+  assert.match(sent[0].request_id,/^[A-Za-z0-9_-]{8,80}$/);
+  await ctx.onlineDownload('42');
+  assert.equal(sent.length,1);
+  await ctx.onlinePoll();
+  assert.equal(vm.runInContext('pendingDownloads.size',ctx),0);
+  await ctx.onlineDownload('42');
+  assert.equal(sent.length,2);
+  assert.notEqual(sent[0].request_id,sent[1].request_id);
+});
+
+test('distinct tasks for one book remain distinct, repeated snapshots and reloads are deduplicated',()=>{
+  let saved;
+  const code=source('function _downloadTaskKey(', 'async function syncCompletedOutputs(')+
+    source('const _loggedTaskKeys=', 'function formatResultText(');
+  const storage={getItem:key=>key==='cwm-dllog'?saved:null,setItem:(key,value)=>{saved=value;}};
+  for(let reload=0;reload<2;reload++){
+    const ctx=setup(code,{localStorage:storage});
+    for(const id of ['a','a','b'])ctx.logTaskOnce({task_id:id,book_id:'1',message:'ok'});
+  }
+  assert.deepEqual(JSON.parse(saved).map(row=>row.key),['b','a']);
+});
+
+test('a failed state refresh and failed settings refresh both retry the same revision',async()=>{
+  let state=0,settings=0;
+  const ctx=setup(source('let uiRevision=null','async function loadOutputsFromLegacyState(')+'uiRevision=1;',{
+    _onlineStatusRequestId:0,authActionBusy:false,loginRevision:'A',selected:new Set(),
+    loginStatusBusy:false,loginRetryAt:0,polling:false,onPolling:false,
+    pollApi:async()=>({revision:2}),
+    authApi:async()=>{
+      if(++state===1)throw Error('offline');
+      return {revision:2,local:[],library:[],outputs:[],cache_revision:'c'};
+    },
+    renderLocal(){},renderLib(){},renderOut(){},async loadSources(){},
+    loadExportDir:async()=>{if(++settings===2)ctx.loadExportDir.revision=2;}
+  });
+  await ctx.checkUiRevision();
+  assert.equal(vm.runInContext('uiRevision',ctx),1);
+  for(let i=0;i<3;i++)await ctx.checkUiRevision();
+  assert.equal(state,2);
+  assert.equal(vm.runInContext('uiRevision',ctx),2);
+  assert.equal(settings,2);
+});
+
+test('update checker uses the release version bounds and rejects collisions',()=>{
+  const {versionOf}=setup(source('  function versionOf(text){','  function check(manual){'));
+  assert.equal(versionOf('v2.1.6'),20106);
+  assert.equal(versionOf('2.1.6'),20106);
+  assert.equal(versionOf('v210000.0.0'),2100000000);
+  for(const tag of ['v2.01.6','v2.1.100','v2.100.1','v2.1.6-x','v210000.0.1','v0.0.0']){
+    assert.equal(versionOf(tag),0,tag);
+  }
+});
+
+test('automatic checks respect a newly disabled setting and never open the browser',async()=>{
+  const timers=[],opened=[];
+  let requests=0,enabled=true;
+  const ctx=setup(source('/* ===== 标题栏：版本号 + 检查更新','</script>'),{
+    document:{querySelector:q=>q==='.titlebar'?{querySelector:()=>null,setAttribute(){}}:null,
+      getElementById:()=>({addEventListener(){}}),addEventListener(){}},
+    window:{CwmAndroid:{getAppInfo:()=>JSON.stringify({versionName:'2.1.6'}),openExternal:u=>opened.push(u)}},
+    localStorage:{getItem:()=>enabled?'1':'0'},setTimeout:(fn,ms)=>{timers.push([fn,ms]);return timers.length;},
+    fetch:async()=>{requests++;return {ok:true,json:async()=>({tag_name:'v2.1.7',html_url:'https://example.invalid/new',
+      assets:[{name:'test.apk',state:'uploaded',size:123,browser_download_url:'https://example.invalid/new.apk'}]})};}
+  });
+  const startup=timers.find(([,ms])=>ms===3000)[0];
+  enabled=false;startup();
+  assert.equal(requests,0);
+  enabled=true;ctx.window.cwmCheckUpdate();
+  await new Promise(resolve=>setImmediate(resolve));
+  startup();
+  assert.equal(opened.length,0);
+  assert.equal(requests,1);
+  ctx.window.cwmCheckUpdate();
+  assert.equal(opened.length,1);
+});
+
+test('LAN display distinguishes saved state and active listener; browsers cannot change it',async()=>{
+  let response={lan_enabled:true,lan_requested:false,lan_urls:['http://example.invalid/']};
+  const ctx=setup(source('let networkRequestId=', 'const _optionalScripts=')+
+    source('  var canSetLan=', '  function applyAuto(')+
+    source('  function displayLan(', '  applyAuto(autoUpdate);'),{
+    pollApi:async()=>response,bridge:()=>null,location:{origin:'http://localhost'},
+    swLan:{},frLan:{},setSwitch:(el,value)=>{el.value=value;}
+  });
+  await ctx.refreshNetwork();
+  assert.equal(ctx.swLan.disabled,true);
+  assert.equal(ctx.swLan.value,false);
+  assert.match(ctx.$('#network-lan-url').textContent,/example.invalid/);
+  assert.match(ctx.$('#set-lan-hint').textContent,/重启后关闭/);
+  ctx.applyLan(true);assert.equal(ctx.swLan.value,false);
+  response={lan_enabled:false,lan_requested:true};
+  await ctx.refreshNetwork();
+  assert.match(ctx.$('#network-lan-url').textContent,/仅本机/);
+  assert.match(ctx.$('#fr-lan-hint').textContent,/重启后开启/);
+});
+
+test('an expired SMS session can be replaced and the proof stays on the matching send',async()=>{
+  const posted=[];
+  const ctx=setup(requestIds+source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);"),{
+    _ver:()=> '2.9.366',authPayload:p=>p,startResend(){},authFailureText:e=>e.message,
+    requestHumanVerification:async challenge=>({session_id:challenge.session_id}),
+    authApi:async(url,opts)=>{
+      posted.push([url,JSON.parse(opts.body)]);
+      return posted.length===1
+        ? {ok:false,need_geetest:true,sms_session_id:'fresh',geetest:{session_id:'proof'}}
+        : {ok:true,code_sent:true,sms_session_id:'fresh'};
+    }
+  });
+  ctx.$('#phone-sms-consent').checked=true;
+  ctx.$('#code-name').value='+852 12345678';
+  Object.assign(ctx.$('#phone-area'),{value:'2',selectedIndex:0,options:[{dataset:{code:'852'}}]});
+  vm.runInContext("phoneSmsPending={id:'expired',key:phoneSmsContext().key}",ctx);
+  await ctx.$('#btn-send-code').onclick();
+  const {sms_request_id}=posted[0][1];
+  assert.match(sms_request_id,/^[A-Za-z0-9_-]{8,128}$/);
+  assert.deepEqual(posted,[
+    ['/api/online/phone/send_code',{phone_number:'2-12345678',consent:true,sms_request_id}],
+    ['/api/online/phone/send_code',{phone_number:'2-12345678',consent:true,sms_request_id,sms_session_id:'fresh',
+      geetest:{session_id:'proof'}}]
+  ]);
+  assert.equal(vm.runInContext('phoneSmsPending.id',ctx),'fresh');
+});
+
+test('late SMS confirmation refreshes the current login instead of accepting stale form values',async()=>{
+  let refresh=0;
+  const ctx=setup(requestIds+source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);"),{
+    _ver:()=> '2.9.366',authPayload:p=>p,onStatus:async()=>{refresh++;},
+    authApi:async()=>{
+      ctx.$('#code-name').value='+852 88888888';ctx.invalidatePhoneSms();
+      return {ok:true,login_revision:'other'};
+    }
+  });
+  ctx.$('#phone-sms-consent').checked=true;
+  ctx.$('#code-name').value='+852 12345678';
+  ctx.$('#code-val').value='1234';
+  Object.assign(ctx.$('#phone-area'),{value:'2',selectedIndex:0,options:[{dataset:{code:'852'}}]});
+  vm.runInContext("phoneSmsPending={id:'pending',key:phoneSmsContext().key}",ctx);
+  await ctx.$('#btn-code-login').onclick();
+  assert.equal(refresh,1);
+  assert.equal(vm.runInContext('phoneSmsPending',ctx),null);
+});
+
+test('cache deletion only offers the source when every selected book is still there',async()=>{
+  const posts=[],dialogs=[],plans=[];
+  const paths={database:'/B/db',books:'/B/books',keys:'/B/keys'};
+  let choice='local';
+  const ctx=setup(sourceDetails+source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick="),{
+    cacheRevision:'c',cacheSourcePaths:paths,cacheSourceDelete:true,cacheSourceIds:new Set(['11','12']),
+    selected:new Set(['11','12']),stateRequestId:0,
+    confirmDialog:async opts=>{dialogs.push(opts);return choice;},
+    postJson:async(url,payload)=>{
+      plans.push([url,JSON.parse(JSON.stringify(payload))]);
+      return {ok:true,source_version:'only-these-books',resolved:paths,source_encrypted_chapters:4,source_keys:3};
+    },
+    api:async(url,opts)=>{posts.push(JSON.parse(opts.body));return {ok:true,deleted:[]};},
+    applyLocalLists(){}
+  });
+  const remove=ctx.$('#btn-local-delete').onclick;
+  await remove();
+  choice=true;
+  await remove();
+  ctx.cacheSourceIds.delete('12');
+  await remove();
+  assert.deepEqual(dialogs.map(d=>d.offerLocal),[true,true,false]);
+  for(const path of Object.values(paths))assert.ok(dialogs[0].messageHtml.includes(path));
+  assert.deepEqual(posts.map(p=>p.local_only),[true,false,true]);
+  assert.deepEqual(plans,Array(2).fill(['/api/cache/delete/plan',{ids:['11','12'],cache_revision:'c'}]));
+  assert.deepEqual(posts.map(p=>p.source_version),[undefined,'only-these-books',undefined]);
+  assert.match(dialogs[2].messageHtml,/原来源缺少/);
+});
+
+test('manual and list decryption require the matching cache revision even after import',async()=>{
+  const posts=[];
+  const ctx=setup(sourceDetails+source('async function startDecrypt(','let polling=false,')+
+    source("$('#btn-go').onclick=","$('#btn-local-delete').onclick=")+
+    source("$('#btn-manual-go').onclick=",'// 卡片触摸反馈'),{
+      selected:new Set(['42']),cacheRevision:'old',loadState(){},updateFloat(){},
+      fetchJsonWithTimeout:async(u,o)=>{posts.push(JSON.parse(o.body));return {ok:true};},
+      pollProgress(){},updateAllLocalSelections(){},
+      document:{querySelector:()=>({click(){}})}
+    });
+  await ctx.$('#btn-go').onclick();
+  ctx.cacheRevision='new';
+  await ctx.startDecrypt(['42'],'old');
+  ctx.$('#manual-input').value='12 42';
+  await ctx.$('#btn-manual-go').onclick();
+  ctx.cacheRevision='';
+  await ctx.$('#btn-manual-go').onclick();
+  assert.deepEqual(posts,[{ids:['42'],cache_revision:'old'},{ids:['12','42'],cache_revision:'new'}]);
+});
+
+test('a source used for refresh need not be a favourite',async()=>{
+  const ctx=setup(source('let favSources=', 'function bindSrcActions('),{
+    api:async()=>({saved:'/active',favourites:['/fav'],sources:[{path:'/active'},{path:'/fav'}]}),
+    srcCard:(item,saved,fav)=>item.path+(item.path===saved?' current':'')+(fav?' favourite':'')+'\n',
+    bindSrcActions(){},bindImport(){},importPathInputs:['#src-input']
+  });
+  await ctx.loadSources();
+  assert.equal(ctx.$('#src-list').innerHTML,'/active current\n/fav favourite\n');
+});
+
+test('single downloads, inline anchors and ZIP preparation send the chosen file versions',async()=>{
+  const urls=[];
+  let post;
+  const ctx=setup(output+
+    source('async function downloadSelectedOutputsToCurrentDevice()', "$('#btn-out-download').onclick=")+
+    source('function sortOutputsForDisplay(', 'const outList='),{
+      allOutputs:files(),outSel:new Set(['A.txt']),outFilter:'all',exportOptions:{images:false},
+      nativeDownloadBridge:()=>null,document:{
+        body:{appendChild(){},removeChild(){}},
+        createElement:()=>({style:{},click(){urls.push(this.href);}})
+      },
+      api:async(url,opts)=>{
+        post=JSON.parse(opts.body);
+        return {ok:true,url:'/prepared',filename:post.names.length===1?'A.txt':'out.zip',optional_missing:post.options.images?['图片/A']:[]};
+      },
+      mkIcon(){},icon(){},fmtSize(){},fmtTime(){},updateOutFloat(){}
+    });
+  ctx.renderOut();
+  assert.match(ctx.$('#out-list').innerHTML,/href="\/download\/A.txt\?version=a"/);
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  assert.deepEqual(urls,['/prepared']);
+  assert.deepEqual(post.expected_versions,{'A.txt':'a'});
+  assert.equal(ctx.outSel.size,0);
+  ctx.outSel=new Set(['A.txt','B.epub']);ctx.exportOptions.images=true;
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  assert.deepEqual(post.expected_versions,{'A.txt':'a','B.epub':'b'});
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+  assert.match(ctx.messages.at(-1),/附加项不完整/);
+});
+
+const exportSettings=source('function clearSelectionForSettingsChange(', 'function renderFavDirs(')+
+    source("$('#btn-save-dir').onclick=",'// APK 当前设备下载目录');
+function settingsPage(overrides){
+  return setup(output+exportSettings,{
+    exportDir:'/old',exportAutoCleanup:false,exportDirVersion:0,exportCleanupVersion:0,
+    uiRevision:1,exportFavVersion:0,exportCleanupSaving:false,outSel:new Set(['A.txt']),
+    restoreAsyncInput(){},renderOut(){},syncExportCleanupUI(){},...overrides
+  });
+}
+test('either changed export setting clears a selection and announces the change',async()=>{
+  for(const changed of [{dir:'/new',auto_cleanup:false},{dir:'/old',auto_cleanup:true}]){
+    const ctx=settingsPage({pollApi:async()=>changed});
+    await ctx.loadExportDir();
+    assert.equal(ctx.outSel.size,0);
+    assert.match(ctx.messages.at(-1),/重新选择/);
+    assert.equal(ctx.exportDir,changed.dir);
+    assert.equal(ctx.exportAutoCleanup,changed.auto_cleanup);
+  }
+});
+test('late export setting acknowledgements cannot replace a later value from another page',async()=>{
+  let save,reads=0;
+  const ctx=settingsPage({
+    api:()=>new Promise(resolve=>{save=resolve;}),
+    pollApi:async()=>{reads++;return {dir:'/new',auto_cleanup:false};}
+  });
+  const first=ctx.$('#export-auto-cleanup').onclick();
+  await ctx.loadExportDir();save({ok:true,auto_cleanup:true});await first;
+  assert.equal(ctx.exportAutoCleanup,false);
+  ctx.$('#export-dir-input').value='/my-dir';
+  const second=ctx.$('#btn-save-dir').onclick();
+  await ctx.loadExportDir();save({ok:true,dir:'/my-dir'});await second;
+  assert.equal(ctx.exportDir,'/new');
+  assert.equal(ctx.$('#export-dir-input').value,'/my-dir');
+  assert.equal(reads,4);
+});
+
+test('manual task refresh cannot consume the enqueue timeout and identical retries keep the original ID',async()=>{
+  let now=10;
+  const sent=[];
+  const ctx=taskPage({
+    Date:{now:()=>now},
+    fetchJsonWithTimeout:async(u,o)=>{
+      const body=JSON.parse(o.body);
+      sent.push(body);
+      if(sent.length===1)throw Error('lost');
+      return {ok:true,request_id:body.request_id,task_id:'original',duplicate:true};
+    },
+    pollApi:async()=>({running:false,tasks:[],task_revision:100})
+  });
+  await ctx.onlineDownload('42','','Book',['1','2']);
+  await new Promise(resolve=>setImmediate(resolve));
+  for(let i=0;i<18;i++)await ctx.onlinePoll();
+  await ctx.onlineDownload('42','','Book',['1','2']);
+  assert.equal(sent.length,1);
+  assert.equal(ctx.onlineTaskRevision,100);
+  now+=30000;
+  await ctx.onlinePoll();
+  await ctx.onlineDownload('42','','Book',['2','1']);
+  await ctx.onlineDownload('42','','Book',['1']);
+  assert.equal(sent[1].request_id,sent[0].request_id);
+  assert.notEqual(sent[2].request_id,sent[0].request_id);
+});
+
+test('new task revisions refresh short, failed or cleared tasks even when both queues are idle',async()=>{
+  const updates=[];
+  const revision={revision:1,online_task_revision:1,local_task_revision:1,online_running:false,local_running:false};
+  const ctx=setup(source('let uiRevision=null','async function loadOutputsFromLegacyState(')+
+    'uiRevision=1;loadExportDir.revision=1;onlineTaskRevision=1;localTaskRevision=1;',{
+      _onlineStatusRequestId:0,authActionBusy:false,loginRevision:'A',
+      loginStatusBusy:false,loginRetryAt:0,polling:false,onPolling:false,
+      pollApi:async()=>revision,loadExportDir(){},
+      onlinePoll:()=>updates.push('online'),pollProgress:()=>updates.push('local')
+    });
+  await ctx.checkUiRevision();
+  assert.deepEqual(updates,[]);
+  revision.online_task_revision++;
+  await ctx.checkUiRevision();
+  vm.runInContext('onlineTaskRevision=2;',ctx);
+  revision.local_task_revision++;
+  await ctx.checkUiRevision();
+  assert.deepEqual(updates,['online','local']);
+});
+
+test('LAN settings hide all three APK-only update controls',()=>{
+  const ctx=setup(source('  var info=nativeInfo();','  /* 打开 / 关闭 */'),{nativeInfo:()=>null,swAuto:{parentNode:{style:{}}},frAuto:{parentNode:{style:{}}}});
+  for(const button of [ctx.swAuto,ctx.frAuto,ctx.$('#settings-check')]){
+    assert.equal(button.disabled,true);
+    assert.equal(button.parentNode.style.display,'none');
+  }
+});
+
+
+const loginFields=source('function authPayload(data)', 'const TRANSPORT_STORAGE_KEY=');
+const passwordHandlers=source('async function submitAccountAuth(', '// ===== 独立手机号短信登录');
+const smsHandlers=source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);");
+function loginPage(overrides){
+  const ctx=setup(requestIds+loginFields+passwordHandlers+smsHandlers,{
+    loginRevision:'initial',selectedDeviceContext:()=>({device_mode:'compat'}),
+    authFailureText:e=>e.message,_ver:()=> '2.9.366',setInterval:()=>77,clearInterval(){},
+    ...overrides
+  });
+  ctx.$('#on-ver').value='2.9.366';
+  ctx.$('#pwd-name').value='first';
+  ctx.$('#pwd-pass').value='test input';
+  ctx.$('#phone-sms-consent').checked=true;
+  ctx.$('#code-name').value='12345678';
+  Object.assign(ctx.$('#phone-area'),{value:'2',selectedIndex:0,options:[{dataset:{code:'852'}}]});
+  return ctx;
+}
+test('password, resend and phone verification retain the initial login revision and abort on account changes',async()=>{
+  for(const action of ['#btn-pwd-login','#btn-pwd-resend','#btn-send-code','#btn-code-login']){
+    for(const change of [false,true]){
+      const calls=[];
+      const ctx=loginPage({
+        authApi:async(url,opts)=>{
+          calls.push([url,JSON.parse(opts.body)]);
+          if(calls.length===1)return {need_geetest:true,sms_session_id:'sms',geetest:{session_id:'challenge'}};
+          return {ok:true,code_sent:true,sms_session_id:'sms'};
+        },
+        requestHumanVerification:async()=>{
+          if(change)ctx.loginRevision='replaced';
+          return {session_id:'challenge'};
+        },
+        _afterLogin(){},loginFailed(){}
+      });
+      if(action==='#btn-code-login'){
+        ctx.$('#code-val').value='1234';
+        vm.runInContext("phoneSmsPending={id:'sms',key:phoneSmsContext().key}",ctx);
+      }
+      await ctx.$(action).onclick();
+      assert.equal(calls.length,change?1:2,action);
+      assert.ok(calls.every(([,body])=>body.login_revision==='initial'));
+      if(!change){
+        assert.equal(calls[1][1].geetest.session_id,'challenge');
+        if(action==='#btn-pwd-resend')assert.equal(calls[1][0],'/api/online/password_login');
+      }
+    }
+  }
+});
+test('password and reset code state cannot outlive edits to the account or verification configuration',async()=>{
+  let respond;
+  const ctx=loginPage({authApi:()=>new Promise(resolve=>{respond=resolve;})});
+  const pwd=ctx.$('#pwd-name'),row=ctx.$('#pwd-code-row');
+  const request=ctx.$('#btn-pwd-login').onclick();
+  pwd.value='second';pwd.events.input();
+  respond({need_code:true,code_sent:true});await request;
+  assert.equal(row.style.display,'none');
+  const resend=ctx.$('#btn-pwd-resend');
+  const again=resend.onclick();respond({ok:true});await again;
+  assert.equal(resend.disabled,true);
+  pwd.events.input();assert.equal(resend.disabled,false);
+  ctx.$('#reset-name').value='reset-1';
+  const reset=ctx.$('#btn-reset-code');
+  const sending=reset.onclick();ctx.$('#reset-name').value='reset-2';
+  ctx.$('#reset-name').events.input();respond({ok:true});await sending;
+  assert.equal(reset.disabled,false);
+  ctx.$('#reset-code').value='1234';ctx.$('#pwd-code').value='4567';
+  ctx.invalidateVerificationInputs();
+  assert.equal(ctx.$('#reset-code').value,'');
+  assert.equal(ctx.$('#pwd-code').value,'');
+});
+test('unknown password-change outcome and failed auto-login both reconcile without resubmitting',async()=>{
+  for(const result of [{ok:false,change_uncertain:true},{ok:true,password_changed:true,auto_login:false}]){
+    let posts=0,rechecks=0,body;
+    const ctx=loginPage({
+      authApi:async(url,o)=>{posts++;body=JSON.parse(o.body);return result;},
+      onStatus:async()=>{rechecks++;},
+      loginFailed:undefined
+    });
+    vm.runInContext(source('async function loginFailed(', 'let _pendingGeetest='),ctx);
+    ctx.$('#reset-name').value='first';
+    ctx.$('#reset-code').value='1234';
+    ctx.$('#reset-pass').value=ctx.$('#reset-pass-confirm').value='new input';
+    await ctx.$('#btn-reset-submit').onclick();
+    assert.equal(posts,1);assert.equal(rechecks,1);
+    assert.equal(body.login_revision,'initial');
+    assert.equal(ctx.$('#reset-pass').value,'');
+    assert.match(ctx.messages.at(-1),result.change_uncertain?/未确认/:/自动登录失败/);
+    assert.doesNotMatch(ctx.messages.join(' '),/密码修改失败/);
+  }
+});
+test('verified SMS recovery requires explicit restart and a fresh challenge for the same phone',async()=>{
+  for(const action of ['cancel','changed','cooldown','confirm']){
+    const posts=[];
+    let confirmations=0;
+    const ctx=loginPage({
+      confirmDialog:async()=>{
+        confirmations++;
+        if(action==='changed')ctx.$('#code-name').value='55555555';
+        return action!=='cancel';
+      },
+      authApi:async(url,o)=>{
+        posts.push(JSON.parse(o.body));
+        if(posts.length===1)return {ok:false,activation_pending:true,retry_after_seconds:action==='cooldown'?5:0};
+        if(posts.length===2)return {ok:false,sms_session_id:'fresh',need_geetest:true,geetest:{session_id:'challenge'}};
+        return {ok:true,code_sent:true,sms_session_id:'fresh'};
+      },
+      requestHumanVerification:async()=>({session_id:'challenge'})
+    });
+    await ctx.$('#btn-send-code').onclick();
+    assert.equal(confirmations,action==='cooldown'?0:1);
+    assert.equal(posts.length,action==='confirm'?3:1);
+    assert.equal(posts[0].restart_sms,undefined);
+    if(action==='confirm'){
+      assert.equal(posts[1].restart_sms,true);
+      assert.equal(posts[1].sms_session_id,undefined);
+      assert.equal(posts[1].geetest,undefined);
+      assert.equal(posts[2].restart_sms,undefined);
+      assert.equal(posts[2].geetest.session_id,'challenge');
+      assert.equal(posts[2].sms_session_id,'fresh');
+      assert.equal(posts[2].login_revision,'initial');
+    }
+  }
+});
+test('after login status goes offline, the next foreground event retries even with an empty login revision',async()=>{
+  let calls=0;
+  const code=source('let uiRevision=null','async function loadOutputsFromLegacyState(')+
+    source('let _onlineStatusRequestId=','function invalidateLoginView(')+
+    source('async function onStatus(', "$('#btn-auth-retry')")+
+    source('function syncPageActivity()', "document.addEventListener('visibilitychange',syncPageActivity);")+
+    'uiRevision=1;loadExportDir.revision=1;';
+  const ctx=setup(code,{
+    loadExportDir(){},onPolling:false,polling:false,
+    _showOnlineAuthChecking(){},_showOnlineAuthStatusFailure(){},_hideOnlineAuthStatus(){},_resetOnlineAuthVisualState(){},
+    dismissLoginVerification(){},invalidatePhoneSms(){},invalidatePasswordCode(){},invalidateResetCode(){},
+    authFailureText:e=>e.message,pendingDownloads:new Map(),unconfirmedDownloads:new Map(),_chapModalBid:null,clearShelf(){},
+    resumePausedPolls(){},
+    authApi:async()=>{if(++calls===1)throw Error('offline');return {logged_in:false,login_revision:'B'};},
+    pollApi:async()=>({revision:1,login_revision:'B'})
+  });
+  ctx.document.documentElement={classList:{toggle(){}}};
+  await ctx.onStatus();
+  await ctx.checkUiRevision();
+  assert.equal(calls,1);
+  ctx.syncPageActivity();await new Promise(r=>setImmediate(r));
+  assert.equal(calls,2);
+  assert.equal(vm.runInContext('loginRevision',ctx),'B');
+  ctx.syncPageActivity();await new Promise(r=>setImmediate(r));
+  assert.equal(calls,2);
+});
+
+
+test('if the source changes while planning deletion there is no stale confirmation',async()=>{
+  let reply;
+  const dialogs=[],requests=[];
+  const ctx=setup(sourceDetails+source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick="),{
+    cacheRevision:'batch1',cacheSourcePaths:{database:'D',books:'B',keys:'K'},cacheSourceDelete:true,cacheSourceIds:new Set(['11']),
+    selected:new Set(['11']),stateRequestId:0,applyLocalLists(){},
+    postJson:()=>new Promise(resolve=>{reply=resolve;}),
+    confirmDialog:async opts=>{dialogs.push(opts);return true;},
+    api:async(url,opts)=>{requests.push(JSON.parse(opts.body));return {ok:true,deleted:['11']};}
+  });
+  const remove=ctx.$('#btn-local-delete').onclick;
+  const waiting=remove();
+  ctx.cacheRevision='batch2';reply({ok:true,source_version:'stale'});await waiting;
+  assert.equal(dialogs.length,0);assert.equal(requests.length,0);
+  const retry=remove();
+  reply({ok:false,error:'not readable'});await retry;
+  assert.equal(dialogs[0].offerLocal,false);
+  assert.deepEqual(requests,[{ids:['11'],cache_revision:'batch2',local_only:true}]);
+});
+
+test('cache deletion never offers a new path or an unreported one',async()=>{
+  const paths={database:'/B/db',books:'/B/books',keys:'/B/keys'};
+  for(const resolved of [null,{...paths,books:'/C/books'}]){
+    const ctx=setup(sourceDetails+source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick="),{
+      selected:new Set(['11']),cacheSourceIds:new Set(['11']),cacheRevision:'batch',
+      cacheSourceDelete:true,cacheSourcePaths:paths,
+      postJson:async()=>({ok:true,source_version:'v',resolved}),
+      confirmDialog:async opts=>{ctx.opts=opts;return false;}
+    });
+    await ctx.$('#btn-local-delete').onclick();
+    assert.equal(ctx.opts.offerLocal,false);
+    assert.match(ctx.opts.messageHtml,/仅删除内部副本/);
+  }
+});
+
+test('an active source edit disables import until it is dismissed',async()=>{
+  const edit={dataset:{editsrc:'/A'},closest:()=>card};
+  const importBtn={dataset:{path:'/A'},closest:()=>card};
+  const box={querySelectorAll:key=>({'[data-editsrc]':[edit],'.act-import':[importBtn]})[key]||[]};
+  const input={value:'/A',focus(){},setSelectionRange(){}};
+  const cancel={},save={};
+  const name={querySelector:key=>({'.edit-inp':input,'.ed-ok':save,'.ed-cancel':cancel})[key]};
+  const card={querySelector:key=>({'.name':name,'.act-import':importBtn})[key]};
+  const posts=[];
+  const ctx=setup(source('function bindSrcActions(',"$('#btn-add-src').onclick=")+
+    source('function bindImport(', "$('#btn-probe').onclick="),{
+    loadSources(){},
+    api:async(u,o)=>{posts.push(JSON.parse(o.body));return {ok:false};}
+  });
+  ctx.bindSrcActions(box);ctx.bindImport(box);
+  edit.onclick();input.value='/B';
+  assert.equal(importBtn.disabled,true);
+  await importBtn.onclick();assert.equal(posts.length,0);
+  cancel.onclick();assert.equal(importBtn.disabled,false);
+  await importBtn.onclick();assert.deepEqual(posts,[{path:'/A'}]);
+});
+
+test('a lost whole-book receipt survives switching between shelf and manual entry',async()=>{
+  let now=5;
+  const sent=[];
+  const ctx=taskPage({
+    Date:{now:()=>now},
+    fetchJsonWithTimeout:async (url,o)=>{
+      const body=JSON.parse(o.body);sent.push(body);
+      if(sent.length===1)throw Error('offline');
+      return {ok:true,request_id:body.request_id,task_id:'existing',duplicate:true};
+    },
+    pollApi:async()=>({running:false,tasks:[]})
+  });
+  await ctx.onlineDownload('42','','Old title');
+  now+=31000;await ctx.onlinePoll();
+  await ctx.onlineDownload('42');
+  assert.equal(sent[0].request_id,sent[1].request_id);
+  await ctx.onlineDownload('42');
+  assert.notEqual(sent[0].request_id,sent[2].request_id);
+});
+
+test('lost SMS replies are looked up without resending the message, including before login',async()=>{
+  for(const late of [false,true]){
+    const calls=[];
+    let reads=0;
+    const ctx=loginPage({
+      authApi:async(url,o)=>{
+        const data=JSON.parse(o.body);calls.push([url.split('/').at(-1),data]);
+        if(url.endsWith('/send_code'))throw new TypeError('offline');
+        if(url.endsWith('/send_status')){
+          if(++reads===1&&late)return {ok:false,error:'not yet'};
+          return {ok:true,code_sent:true,sms_session_id:'original',retry_after_seconds:10};
+        }
+        return {ok:true};
+      },_afterLogin(){}
+    });
+    await ctx.$('#btn-send-code').onclick();
+    if(late)assert.equal(ctx.$('#btn-send-code').textContent,'查询发送结果');
+    ctx.$('#code-val').value='1234';
+    await ctx.$('#btn-code-login').onclick();
+    assert.deepEqual(calls.map(([action])=>action),late?
+      ['send_code','send_status','send_status','login']:['send_code','send_status','login']);
+    const id=calls[0][1].sms_request_id;
+    assert.ok(id);
+    for(const [,data] of calls.slice(1,-1)){
+      assert.equal(data.sms_request_id,id);
+      assert.equal(data.ver_code,undefined);assert.equal(data.geetest,undefined);
+    }
+    assert.equal(calls.at(-1)[1].sms_session_id,'original');
+  }
+});
+
+test('lost SMS lookup cannot activate a different phone or automatically resend',async()=>{
+  const calls=[];
+  const ctx=loginPage({
+    authApi:async url=>{calls.push(url);throw new TypeError('offline');},
+    confirmDialog:async()=>false
+  });
+  await ctx.$('#btn-send-code').onclick();
+  await ctx.$('#btn-send-code').onclick();
+  assert.equal(calls.filter(url=>url.endsWith('send_code')).length,1);
+  ctx.$('#code-name').value='00001111';ctx.invalidatePhoneSms();
+  ctx.$('#code-val').value='4321';
+  await ctx.$('#btn-code-login').onclick();
+  assert.equal(calls.filter(url=>url.endsWith('send_status')).length,2);
+  assert.equal(calls.filter(url=>url.endsWith('login')).length,0);
+});
+
+test('only stale verification dialogs are dismissed, without cancelling a download',async()=>{
+  const shown=[],dismissed=[],posted=[];
+  const ctx=setup(verification+source('function invalidateLoginView(', 'function showWallet('),{
+    loginRevision:'A',_onlineStatusRequestId:0,clearShelf(){},_chapModalBid:null,
+    invalidatePhoneSms(){},invalidatePasswordCode(){},invalidateResetCode(){},
+    window:{CwmAndroid:{
+      showGeetest:raw=>shown.push(JSON.parse(raw).session_id),
+      dismissGeetest:id=>dismissed.push(id)
+    }},
+    authApi:async(url,opts)=>{posted.push(JSON.parse(opts.body));return {ok:true};}
+  });
+  const old=ctx.requestHumanVerification({session_id:'old'});
+  ctx.invalidateLoginView();
+  await assert.rejects(old,e=>e.stale===true);
+  const next=ctx.handleDownloadVerification([verifyTask]);
+  ctx.window.cwmGeetestResult({ok:false,session_id:'old'});
+  ctx.dismissLoginVerification();
+  assert.deepEqual(shown,['old','s']);
+  assert.deepEqual(dismissed,['old']);
+  await ctx.handleDownloadVerification([]);await next;
+  assert.deepEqual(dismissed,['old','s']);
+  assert.deepEqual(posted,[]);
+});
+
+test('manual errors with no matching card remain visible after the queue stops',()=>{
+  const ctx=setup(source('function progHTML(', 'function updateLocalProgress('),{
+    localBooks:[{id:'1'}],progressCache:{
+      1:{status:'done',message:'matched task'},
+      2:{status:'error',message:'failure reason'}
+    }
+  });
+  ctx.renderOtherLocalTasks();
+  const box=ctx.$('#local-unmatched');
+  assert.match(box.innerHTML,/手动书号 2/);assert.match(box.innerHTML,/failure reason/);
+  assert.doesNotMatch(box.innerHTML,/matched task/);
+  ctx.progressCache={};ctx.renderOtherLocalTasks();assert.equal(box.innerHTML,'');
+});
+
+test('rejected browser preparation preserves the selected file and reports the conflict',async()=>{
+  const ctx=setup(output+source('async function downloadSelectedOutputsToCurrentDevice()', "$('#btn-out-download').onclick="),{
+    allOutputs:files(),outSel:new Set(['A.txt']),exportOptions:{},nativeDownloadBridge:()=>null,
+    mkIcon(){},api:async()=>({ok:false,error:'generation running'})
+  });
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+  assert.match(ctx.messages.at(-1),/generation running/);
+  assert.equal(ctx.$('#btn-out-download').disabled,false);
+});
+
+test('rejecting submission preserves the chapter selection and a late success leaves new edits open',async()=>{
+  let accept,closed=0,ids=['11','12'];
+  const ctx=setup(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
+    _chapModalBid:'1',_chapSeq:6,loginRevision:'A',_chapModalName:'A',_chapSelectionData:{login_revision:'A'},
+    closeChapModal:()=>closed++,onlineDownload:(bid,c,name,chapters,callback)=>{accept=callback;}
+  });
+  ctx.$('#chap-list').querySelectorAll=()=>ids.map(chapterId=>({dataset:{chapterId}}));
+  const button=ctx.$('#chap-modal-ok');
+  await button.onclick();assert.equal(closed,0);assert.equal(button.disabled,false);
+  ids.pop();accept();assert.equal(closed,0);
+  await button.onclick();accept();assert.equal(closed,1);
+});
+
+
+test('denied storage falls back to page memory and theme initialization continues',()=>{
+  const code='Object.defineProperty(globalThis,"localStorage",{get(){throw Error("denied");}});'+
+    source('function initTheme()', 'function fmtTime(')+'\ninitTheme();';
+  const ctx=setup(code,{document:{getElementById(){},addEventListener(){}},window:{addEventListener(){}}});
+  vm.runInContext("cwmStorage.setItem('theme','dark')",ctx);
+  assert.equal(vm.runInContext("cwmStorage.getItem('theme')",ctx),'dark');
+  vm.runInContext("cwmStorage.removeItem('theme')",ctx);
+  assert.equal(vm.runInContext("cwmStorage.getItem('theme')",ctx),null);
+});
+
+test('slow state and settings reads leave login and task polling independent',async()=>{
+  const snapshot={revision:2,login_revision:'A',online_task_revision:1};
+  let resolveState,resolveSettings,taskReads=0,loginReads=0,stateReads=0,settingReads=0;
+  const ctx=setup(source('let uiRevision=null','async function loadOutputsFromLegacyState(')+
+      'uiRevision=1;onlineTaskRevision=1;loadExportDir.revision=1;',{
+    _onlineStatusRequestId:0,authActionBusy:false,loginRevision:'A',selected:new Set(),
+    loginStatusBusy:false,loginRetryAt:0,polling:false,onPolling:false,
+    pollApi:async()=>snapshot,
+    authApi:()=>new Promise(resolve=>{resolveState=resolve;stateReads++;}),
+    loadExportDir:()=>new Promise(resolve=>{resolveSettings=resolve;settingReads++;}),
+    onStatus(){loginReads++;},invalidateLoginView(){ctx.loginRevision='';},onlinePoll(){taskReads++;}
+  });
+  await ctx.checkUiRevision();
+  snapshot.login_revision='B';snapshot.online_task_revision++;
+  await ctx.checkUiRevision();
+  assert.equal(loginReads,1);assert.equal(taskReads,1);
+  assert.equal(stateReads,1);assert.equal(settingReads,1);
+  resolveState(null);resolveSettings(false);
+});
+
+test('clearing download history survives reload and does not suppress a later task for the same book',()=>{
+  const values=new Map();
+  const storage={
+    getItem:key=>values.get(key),setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)
+  };
+  const page=()=>setup(source('function _downloadTaskKey(', 'async function syncCompletedOutputs(')+
+    source('const _loggedTaskKeys=', 'function formatResultText('),{localStorage:storage,renderDlLog(){}});
+  let ctx=page();
+  const done=Array.from({length:31},(_,i)=>({task_id:'task'+i,book_id:'1',message:'ok'}));
+  done.forEach(task=>ctx.logTaskOnce(task));
+  ctx.clearDownloadLog(JSON.parse(values.get('cwm-dllog')));
+  ctx=page();done.forEach(task=>ctx.logTaskOnce(task));
+  assert.equal(values.has('cwm-dllog'),false);
+  ctx.logTaskOnce({...done[0],task_id:'later'});
+  assert.deepEqual(JSON.parse(values.get('cwm-dllog')).map(entry=>entry.key),['later']);
+});
+
+test('export favourites refresh from the saved list even if an older acknowledgement arrives last',async()=>{
+  let first;
+  const ctx=settingsPage({
+    api:()=>new Promise(resolve=>{first=resolve;}),
+    pollApi:async()=>({auto_cleanup:false,dir:'/old',suggestions:['/A','/B']}),
+    renderFavDirs:dirs=>{ctx.last=[...dirs];}
+  });
+  vm.runInContext(source('async function refreshFavouriteDirs()', "$('#btn-save-dir').onclick="),ctx);
+  ctx.$('#export-dir-input').value='/A';
+  const earlier=ctx.$('#btn-add-fav').onclick();
+  ctx.$('#export-dir-input').value='/B';
+  ctx.api=async()=>({ok:true,dirs:['/A','/B']});
+  await ctx.$('#btn-add-fav').onclick();
+  first({ok:true,dirs:['/A']});await earlier;
+  assert.deepEqual(ctx.last,['/A','/B']);
+});
+
+test('a previous SAF reply does not uncheck the same file selected again while saving',async()=>{
+  let id;
+  const ctx=setup(output+reportOutput+requestIds+source('let nativeDownload=null;', 'function nativeDownloadBridge(')+
+    source('window.cwmNativeDownloadResult=', 'const nativeDirButton=')+
+    source('async function downloadSelectedOutputsToCurrentDevice()', "$('#btn-out-download').onclick="),{
+      outSel:new Set(),allOutputs:files(),exportOptions:{},mkIcon(){},renderOut(){},loadNativeDownloadDirectory(){},
+      nativeDownloadBridge:()=>({downloadOutputs:(names,opts)=>{id=JSON.parse(opts).request_id;}})
+    });
+  ctx.setOutputSelected('A.txt',true);ctx.setOutputSelected('B.epub',true);
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  ctx.setOutputSelected('A.txt',false);ctx.setOutputSelected('A.txt',true);
+  ctx.window.cwmNativeDownloadResult({batch:true,request_id:id,type:'completed',clear_selection:true});
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+});
+
+test('the release checker requires an uploaded nonempty APK and a download URL',()=>{
+  const {hasInstallPackage}=setup(source('  function hasInstallPackage(', '  function check(manual){'));
+  const ready={state:'uploaded',name:'test.apk',size:42,browser_download_url:'https://example.invalid/new.apk'};
+  for(const assets of [[],undefined,[{...ready,name:'test.zip'}],[{...ready,size:0}],
+      [{...ready,state:'starter'}],[{...ready,browser_download_url:''}]]){
+    assert.equal(hasInstallPackage({assets}),false);
+  }
+  assert.equal(hasInstallPackage({assets:[ready]}),true);
+});
+
+test('late password-reset result does not clear a second form or its resend timer',async()=>{
+  for(const result of [{ok:true,password_changed:true,auto_login:false},{ok:false,change_uncertain:true}]){
+    let release;
+    const ctx=loginPage({
+      authApi:async url=>url.endsWith('/modify')?new Promise(resolve=>{release=resolve;}):{ok:true},
+      onStatus:async()=>{}
+    });
+    vm.runInContext(source('async function loginFailed(', 'let _pendingGeetest='),ctx);
+    ctx.resetPanel(true);ctx.$('#reset-name').value='first';
+    ctx.$('#reset-code').value='1234';ctx.$('#reset-pass').value=ctx.$('#reset-pass-confirm').value='test password';
+    const request=ctx.$('#btn-reset-submit').onclick();
+    ctx.resetPanel(false);ctx.$('#pwd-name').value='second';ctx.resetPanel(true);
+    await ctx.$('#btn-reset-code').onclick();ctx.$('#reset-code').value='4321';
+    release(result);await request;
+    assert.equal(ctx.$('#password-reset-panel').hidden,false);
+    assert.equal(ctx.$('#reset-code').value,'4321');
+    assert.equal(ctx.$('#btn-reset-code')._resendTimer,77);
+    assert.match(ctx.messages.at(-1),/上一次.*(自动登录失败|未确认)/);
+  }
+});
+
+test('a late task receipt after the retry window acknowledges the original selection once',async()=>{
+  let now=100,sent,accepted=0,feedback='';
+  const ctx=taskPage({
+    Date:{now:()=>now},
+    fetchJsonWithTimeout:async(url,options)=>{sent=JSON.parse(options.body);throw Error('offline');},
+    pollApi:async()=>({tasks:[],running:false})
+  });
+  await ctx.onlineDownload('1','','Book',['11'],()=>accepted++,message=>{feedback=message;});
+  now+=16000;await ctx.onlinePoll();assert.match(feedback,/手动重试/);
+  const receipt={book_id:'1',request_id:sent.request_id,task_id:'T',status:'done'};
+  ctx.reconcileDownloads([{...receipt,book_id:'2'}],[]);assert.equal(accepted,0);
+  ctx.reconcileDownloads([receipt],[]);ctx.reconcileDownloads([receipt],[]);
+  assert.equal(accepted,1);assert.equal(vm.runInContext('unconfirmedDownloads.size',ctx),0);
+  assert.match(ctx.messages.at(-1),/原下载任务/);
+});
+
+test('slow or failed output refresh cannot delay task verification, and failed reads retry independently',async()=>{
+  const timers=[],queries=[],prompts=[];
+  let release,reads=0;
+  const done={status:'done',task_id:'first',book_id:'1'};
+  const ctx=taskPage({
+    logTaskOnce:()=>false,
+    pollApi:async url=>{
+      queries.push(url);
+      return {tasks:[done,{book_id:'2',status:queries.length===1?'running':'verification'}],running:true};
+    },
+    handleDownloadVerification:tasks=>prompts.push(tasks[1].status),
+    setTimeout:(fn,ms)=>{timers.push([fn,ms]);return timers.length;},
+    loadOutputsFromLegacyState:async()=>{
+      if(++reads===1)await new Promise((_,reject)=>{release=reject;});
+    }
+  });
+  await ctx.onlinePoll();await ctx.onlinePoll();await ctx.onlinePoll();
+  assert.equal(queries.length,3);assert.equal(reads,1);assert.equal(prompts[1],'verification');
+  release(Error('offline'));await new Promise(r=>setImmediate(r));
+  timers.find(([,ms])=>ms===3000)[0]();await new Promise(r=>setImmediate(r));
+  await ctx.onlinePoll();
+  assert.equal(reads,2);assert.ok(ctx._outputsSyncedForDoneTasks.has('first'));
+});
+
+test('chapter picker moves focus, reports rejection inside the dialog and restores focus when closed',async()=>{
+  let focused;
+  const ctx=setup(source('function openChapModal(', 'async function loadChapterTree(')+
+    source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
+      _chapModalBid:null,_chapModalName:'',_chapSelectionData:null,_chapSeq:1,loginRevision:'L',
+      loadChapterTree(){},onlineDownload:async(b,c,n,ids,accepted,report)=>{report('queue busy');}
+    });
+  const modal=ctx.$('#chap-modal'),trigger={focus(){focused='trigger';},isConnected:true};
+  modal.contains=()=>false;modal.removeAttribute=()=>{};
+  modal.classList={contains:()=>true,add(){},remove(){}};
+  ctx.$('#chap-modal-title').focus=()=>{focused='title';};
+  ctx.$('#chap-list').querySelectorAll=()=>[{dataset:{chapterId:'11'}}];
+  ctx.openChapModal('1','Book',trigger);
+  assert.equal(modal['aria-hidden'],'false');assert.equal(focused,'title');
+  ctx._chapSelectionData={login_revision:'L'};
+  await ctx.$('#chap-modal-ok').onclick();
+  assert.equal(ctx.$('#chap-feedback').textContent,'queue busy');
+  assert.equal(modal.hidden,false);assert.equal(ctx.$('#chap-modal-ok').disabled,false);
+  ctx.closeChapModal();
+  assert.equal(modal['aria-hidden'],'true');assert.equal(modal.inert,true);assert.equal(focused,'trigger');
+});
+
+test('reloading more than 30 completed tasks preserves the timestamps of all retained entries',()=>{
+  const tasks=Array.from({length:31},(_,id)=>({task_id:'T'+id,book_id:String(id),message:'ok'}));
+  const previous=tasks.slice(-30).reverse().map((t,i)=>({key:t.task_id,t:100000-i,bid:t.book_id,msg:t.message}));
+  let rows=JSON.stringify(previous);
+  const ctx=setup(source('function _downloadTaskKey(', 'async function syncCompletedOutputs(')+
+    source('const _loggedTaskKeys=', 'function formatResultText('),{
+      localStorage:{getItem:k=>k==='cwm-dllog'?rows:null,setItem:(k,v)=>{rows=v;}}
+    });
+  ctx.logTaskOnce(tasks);assert.deepEqual(JSON.parse(rows),previous);
+  ctx.logTaskOnce([...tasks,{task_id:'new',book_id:'1'}]);
+  const after=JSON.parse(rows);assert.equal(after.length,30);assert.equal(after[0].key,'new');
+  assert.deepEqual(after.slice(1),previous.slice(0,29));
+});
+
+test('the workflow APK name has to match the newer release version',()=>{
+  const {hasInstallPackage}=setup(source('  function hasInstallPackage(', '  function check(manual){'));
+  const asset=version=>({name:'CwmSync-'+version+'-arm64-v8a.apk',size:123,state:'uploaded',
+     browser_download_url:'https://example.invalid/artifact.apk'});
+  assert.equal(hasInstallPackage({tag_name:'v2.1.7',assets:[asset('2.1.6')]}),false);
+  assert.equal(hasInstallPackage({tag_name:'v2.1.7',assets:[asset('2.1.6'),asset('2.1.7')]}),true);
+  assert.equal(hasInstallPackage({tag_name:'v2.1.7',assets:[{...asset('2.1.7'),name:'CwmSync-2.1.6-universal.apk'}]}),false);
+});
+
+const deletion=sourceDetails+source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick=");
+const plannedPaths={database:'/sample/db',books:'/sample/booksnew',keys:'/sample/keys'};
+const planResult={ok:true,resolved:plannedPaths,source_version:'confirmed',source_encrypted_chapters:6,source_keys:5};
+
+test('cache preflight expires on navigation, a later confirmation, or reselecting the same book',async()=>{
+  for(const change of ['pageRevision+=2','dialogRevision++','setLocalSelected("11",false);setLocalSelected("11",true)']){
+    for(const plan of [planResult,{ok:false,error:'unavailable'}]){
+      let release,dialogs=0;
+      const ctx=setup(deletion,{
+        cacheRevision:'A',cacheSourceDelete:true,cacheSourceIds:new Set(['11']),cacheSourcePaths:plannedPaths,
+        selected:new Set(['11']),postJson:()=>new Promise(resolve=>{release=resolve;}),
+        confirmDialog(){dialogs++;return false;}
+      });
+      const pending=ctx.$('#btn-local-delete').onclick();
+      vm.runInContext(change,ctx);release(plan);await pending;
+      assert.equal(dialogs,0,change);assert.equal(ctx.$('#btn-local-delete').disabled,false);
+    }
+  }
+});
+
+test('confirmation keeps the active dialog, defaults to cancel, and cannot switch the original action',async()=>{
+  let focused;
+  const ctx=setup(source('let _confirmState=null;', '// 长时间复制'),{
+    dialogRevision:0,document:{addEventListener(){},removeEventListener(){}},setTimeout:fn=>fn()
+  });
+  const classes={toggle(){},add(){},remove(){},contains(){return false;}};
+  for(const key of ['mask','ok','msg','cancel','local']){
+    const el=ctx.$('#cfm-'+key);
+    el.classList=el.parentNode.classList=classes;el.focus=()=>{focused=key;};
+  }
+  const first=ctx.confirmDialog({title:'文件',okText:'删除'});
+  assert.equal(await ctx.confirmDialog({title:'缓存',okText:'内部副本'}),false);
+  assert.equal(ctx.$('#cfm-title').textContent,'文件');assert.equal(focused,'cancel');
+  ctx.$('#cfm-ok').onclick();assert.equal(await first,true);
+});
+
+test('deletion displays distinct counts for both locations and requires a complete source preflight',async()=>{
+  for(const count of [undefined,-1,6]){
+    let dialog,body;
+    const ctx=setup(deletion,{
+      cacheRevision:'A',cacheSourceDelete:true,cacheSourceIds:new Set(['11']),cacheSourcePaths:plannedPaths,
+      localBooks:[{id:11,chapters_cached:4}],selected:new Set(['11']),stateRequestId:0,
+      postJson:async()=>({...planResult,source_encrypted_chapters:count}),
+      confirmDialog:async options=>{dialog=options;return true;},
+      api:async(url,req)=>{
+        body=JSON.parse(req.body);
+        return {ok:true,source_deleted:!body.local_only,deleted:['11'],encrypted_chapters:4,keys:3,
+          source_encrypted_chapters:6,source_keys:5};
+      },applyLocalLists(){}
+    });
+    await ctx.$('#btn-local-delete').onclick();
+    assert.equal(body.local_only,count!==6);assert.equal(dialog.offerLocal,count===6);
+    assert.match(dialog.messageHtml,/内部副本.*4 章/);
+    const receipt=ctx.$('#cache-delete-result').textContent;
+    assert.match(receipt,/内部副本 4 章、3 份密钥/);
+    if(count===6){
+      assert.match(dialog.messageHtml,/原来源.*6 章，5 份密钥/);
+      assert.match(receipt,/原来源 6 章、5 份密钥/);
+    }else assert.match(receipt,/原来源未删除/);
+  }
+});
+
+test('split import consumes the detected paths once and does not accept an incomplete result',async()=>{
+  const calls=[];
+  const ctx=setup(split+sourceDetails+source('function renderSplitProbe(', 'function nativeRootBridgeAvailable('),{
+    splitSourceCard:()=>'<button>probe</button>',api:async(url,opts)=>{
+      calls.push(JSON.parse(opts.body));return {ok:false,error:'candidate changed'};
+    }
+  });
+  for(const key of ['db','books','keys'])ctx.$('#split-'+key+'-input').value='/sample';
+  for(const resolved of [{...plannedPaths,keys:''},plannedPaths]){
+    ctx.renderSplitProbe({resolved},ctx.splitPayload());
+    await ctx.$('#btn-import-split-result').onclick();
+    assert.equal(ctx.$('#split-result').innerHTML,'');
+  }
+  assert.deepEqual(calls,[{db_path:'/sample',books_path:'/sample',keys_path:'/sample',expected_resolved:plannedPaths}]);
+  assert.match(ctx.messages.at(-1),/重新检测/);
+});
+
+test('source refresh is bound to the displayed mode and batch and only proceeds with current Root approval',async()=>{
+  const posts=[];let prompt,loaded=0;
+  const ctx=setup(requestIds+source("$('#btn-refresh').onclick=", "$('#btn-refresh-out').onclick=")+
+    source('function nativeRootBridgeAvailable()', '\nif(!nativeRootBridgeAvailable()){'),{
+    window:{CwmAndroid:{confirmRootImport:id=>{prompt=id;}}},
+    cacheRevision:'A',cacheSourceMode:'combined',stateRequestId:0,mkIcon(){},
+    loadState:async()=>{loaded++;return true;},
+    postJson:async(url,payload)=>{
+      posts.push(JSON.parse(JSON.stringify(payload)));
+      return {ok:false,no_source:!payload.source_mode,error:'changed'};
+    }
+  });
+  const refresh=ctx.$('#btn-refresh').onclick;
+  await refresh();assert.equal(prompt,undefined);assert.equal(loaded,1);
+  ctx.cacheSourceMode='root_split';
+  const stale=refresh();ctx.cacheRevision='B';ctx.window.cwmConfirmRootImport(prompt,'');await stale;
+  const cancelled=refresh();ctx.window.cwmConfirmRootImport(prompt,'取消');await cancelled;
+  const accepted=refresh();ctx.window.cwmConfirmRootImport('unrelated','');assert.equal(posts.length,1);
+  ctx.window.cwmConfirmRootImport(prompt,'');await accepted;
+  ctx.cacheSourceMode='';await refresh();
+  assert.match(ctx.messages.at(-1),/未保存导入来源/);
+  assert.deepEqual(posts,[{cache_revision:'A',source_mode:'combined'},
+    {cache_revision:'B',source_mode:'root_split'},{cache_revision:'B',source_mode:''}]);
+  assert.equal(ctx.$('#btn-refresh').disabled,false);
+});
+
+test('favourite-only revision refreshes sources and retains unsubmitted inputs',async()=>{
+  let revision=1,reads=0;
+  const ctx=setup(source('let uiRevision=null','async function loadOutputsFromLegacyState(')+
+    source('let favSources=', 'function bindSrcActions(')+'uiRevision=1;loadExportDir.revision=1;',{
+    loginStatusBusy:false,loginRevision:'login',loginRetryAt:0,_onlineStatusRequestId:0,
+    onPolling:false,polling:false,authActionBusy:false,loadExportDir:async()=>{},
+    pollApi:async()=>({revision}),api:async()=>{reads++;return {sources:[{path:'/fav'+revision}],saved:'/saved'};},
+    bindSrcActions(){},bindImport(){},srcCard:item=>item.path,importPathInputs:['#src-input']
+  });
+  const draft=ctx.$('#src-input');draft.value='/unsaved';draft.dataset.userTouched='1';
+  await ctx.checkUiRevision();await new Promise(r=>setImmediate(r));
+  revision=2;vm.runInContext('uiRevision=2;loadExportDir.revision=2',ctx);
+  await ctx.checkUiRevision();await new Promise(r=>setImmediate(r));
+  await ctx.checkUiRevision();
+  assert.equal(reads,2);assert.equal(ctx.$('#src-list').innerHTML,'/fav2');assert.equal(draft.value,'/unsaved');
+});
+
+test('local enqueue acknowledgement preserves a newer selection of the same book only',async()=>{
+  let release;
+  const ctx=setup(sourceDetails+source("$('#btn-go').onclick=","$('#btn-local-delete').onclick="),{
+    selected:new Set(),cacheRevision:'A',updateFloat(){},updateAllLocalSelections(){},
+    startDecrypt:()=>new Promise(resolve=>{release=resolve;})
+  });
+  ctx.setLocalSelected('11',true);ctx.setLocalSelected('12',true);
+  const pending=ctx.$('#btn-go').onclick();
+  ctx.setLocalSelected('11',false);ctx.setLocalSelected('11',true);
+  release(true);await pending;
+  assert.deepEqual([...ctx.selected],['11']);
+});
+
+test('hidden outputs need explicit review for delete, download and export, including automatic cleanup',async()=>{
+  const dialogs=[];
+  const ctx=setup(output+source('// 批量删除\n', '// 导出目录与自动清理设置')+
+    source('// 批量导出到已设置目录','// 下载到发起请求的当前设备')+
+    source('async function downloadSelectedOutputsToCurrentDevice()', "$('#btn-out-download').onclick="),{
+    allOutputs:[{name:'Visible.txt',type:'txt',version:'new'},{name:'Hidden.epub',type:'epub',version:'original'}],
+    outSel:new Set(['Hidden.epub']),outFilter:'txt',
+    exportDir:'/dest',exportAutoCleanup:true,exportCleanupSaving:false,exportOptions:{},
+    confirmDialog:async dialog=>{dialogs.push(dialog);return false;}
+  });
+  await ctx.$('#btn-out-delete').onclick();
+  await ctx.downloadSelectedOutputsToCurrentDevice();
+  await ctx.$('#btn-out-export').onclick();
+  assert.equal(dialogs.length,3);
+  for(const d of dialogs)assert.match(d.message,/隐藏了 1 个.*\n• Hidden\.epub/);
+  assert.match(dialogs[2].message,/自动清理/);
+  const selection=ctx.chosenOutputs();
+  ctx.confirmDialog=async()=>{ctx.setOutputSelected('Hidden.epub',false);ctx.setOutputSelected('Hidden.epub',true);return true;};
+  assert.equal(await ctx.confirmOutputs(selection,'删除'),false);
+});
+
+test('batch export keeps each failed copy, attachment and cleanup result available',()=>{
+  const ctx=setup(reportOutput);
+  ctx.showExportReport('导出部分失败',{copied:['one.txt'],failed:['two.txt','three.txt'],
+    failed_details:[{name:'two.txt',error:'unavailable'},{name:'three.txt',error:'no space'}],
+    optional_failed:['pictures/one'],optional_missing:['chapters/one'],cleanup_failed:['one.txt']});
+  const text=ctx.$('#export-report-body').textContent;
+  assert.match(text,/two.txt.*unavailable/);assert.match(text,/three.txt.*no space/);
+  assert.match(text,/附加项失败\n• pictures\/one/);assert.match(text,/附加项不完整\n• chapters\/one/);
+  assert.match(text,/未能清理\n• one.txt/);assert.equal(ctx.$('#export-report').hidden,false);
+});

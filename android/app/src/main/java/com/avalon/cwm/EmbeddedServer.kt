@@ -3,6 +3,9 @@ package com.avalon.cwm
 import android.content.Context
 import android.util.Log
 import com.avalon.cwm.backend.server.NativeHttpServer
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
@@ -76,14 +79,36 @@ object EmbeddedServer {
         ensureStarted(context)
     }
 
-    /** The Activity calls this only after a successful localhost HTTP probe. */
-    fun markReady() {
-        synchronized(stateLock) {
-            if (!startBlocked) {
-                if (state == State.STARTING) state = State.RUNNING
-                startupStage = "HTTP 探针通过"
-            }
+    /** An Activity or a restarted foreground service can perform the readiness check. */
+    internal fun probeInstance(): String? {
+        val instance = instanceId ?: return null
+        var connection: HttpURLConnection? = null
+        try {
+            connection = URL(ServerAddressProvider.LOCAL_URL + "/api/native/ping").openConnection() as HttpURLConnection
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("X-CWM-Native-Token", nativeToken)
+            connection.connectTimeout = 1000
+            connection.readTimeout = 1500
+            connection.useCaches = false
+            if (connection.responseCode != 200) return null
+            val result = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+            if (result.optBoolean("ok") && result.optString("service") == "cwm" &&
+                result.optInt("port") == PORT && result.optString("instance") == instance
+            ) return instance
+        } catch (error: Exception) {
+            Log.d(TAG, "Server readiness probe failed: ${error.message}")
+        } finally {
+            connection?.disconnect()
         }
+        return null
+    }
+
+    /** A delayed probe from a previous server cannot mark a new one ready. */
+    fun markReady(instance: String): Boolean = synchronized(stateLock) {
+        if (startBlocked || server?.instanceId != instance) return@synchronized false
+        if (state == State.STARTING) state = State.RUNNING
+        startupStage = "HTTP 探针通过"
+        state == State.RUNNING
     }
 
     /** Cancel startup and release the currently running local HTTP server. */
@@ -99,22 +124,26 @@ object EmbeddedServer {
             current
         }
         try {
-            active?.stop()
+            active?.stopBackend()
         } catch (error: Throwable) {
             Log.w(TAG, "Unable to stop the native server", error)
         }
     }
 
+    val lanEnabled: Boolean? get() = server?.lanEnabled
+    val instanceId: String? get() = server?.instanceId
+
     private fun startServer(context: Context, generation: Long) {
         var candidate: NativeHttpServer? = null
         try {
+            if (startBlocked || generation != startGeneration) return
             reportStage("初始化受限 Root 网关")
             RootImportGateway.initialize(context)
             reportStage("加载并构造 NativeHttpServer")
             val host = if (AppSettings.lanAccess(context)) "0.0.0.0" else "127.0.0.1"
             val created = NativeHttpServer(context, PORT, host, nativeToken, ::reportStage)
             candidate = created
-            reportStage("绑定 0.0.0.0:$PORT")
+            reportStage("绑定 $host:$PORT")
             created.start(fi.iki.elonen.NanoHTTPD.SOCKET_READ_TIMEOUT, false)
 
             val accepted = synchronized(stateLock) {
@@ -127,7 +156,7 @@ object EmbeddedServer {
             }
             if (!accepted) {
                 try {
-                    created.stop()
+                    created.stopBackend()
                 } catch (_: Throwable) {
                     // The explicit exit path is already complete; there is no owner left to notify.
                 }
@@ -135,10 +164,10 @@ object EmbeddedServer {
             }
 
             reportStage("等待 HTTP 探针")
-            Log.i(TAG, "Native Kotlin server listening at http://0.0.0.0:$PORT/")
+            Log.i(TAG, "Native Kotlin server listening at http://$host:$PORT/")
         } catch (error: Throwable) {
             try {
-                candidate?.stop()
+                candidate?.stopBackend()
             } catch (_: Throwable) {
                 // Preserve the original startup error.
             }

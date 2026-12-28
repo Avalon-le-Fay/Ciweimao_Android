@@ -2,16 +2,31 @@ package com.avalon.cwm.backend.server
 
 import android.content.Context
 import com.avalon.cwm.ServerAddressProvider
+import com.avalon.cwm.AppSettings
 import com.avalon.cwm.backend.BackendRuntime
+import com.avalon.cwm.backend.core.RuntimePublication
 import com.avalon.cwm.backend.core.FileTools
+import com.avalon.cwm.backend.export.BookPublication
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
+import java.io.File
+
+// NanoHTTPD passes a decoded path. Decoding again would turn "+" into a space
+// and interpret literal percent sequences as another file's name.
+internal fun resolveDownload(output: File, path: String, version: String?): File? {
+    val file = FileTools.directOutputFile(output, path.removePrefix("/download/"))?.takeIf { it.isFile }
+        ?: return null
+    check(version != null && version == FileTools.outputVersion(file)) { "成品已变化，请刷新列表并重新选择" }
+    BookPublication.requireIntact(file)
+    return file
+}
 
 internal class CoreRoutes(
     private val context: Context,
     private val runtime: BackendRuntime,
     private val accessSessions: AccessSessions,
     private val port: Int,
+    private val lanEnabled: Boolean,
 ) : RouteModule {
     private val imageProxy = ImageProxy(context.cacheDir)
 
@@ -26,17 +41,22 @@ internal class CoreRoutes(
         }
         "/api/login" -> login(session)
         "/api/native/ping" -> HttpSupport.json(
-            JSONObject().put("ok", true).put("service", "cwm").put("port", port),
+            JSONObject().put("ok", true).put("service", "cwm").put("port", port).put("instance", runtime.instanceId),
         )
         "/api/network" -> network(session)
         "/api/state" -> state()
         "/api/revision" -> HttpSupport.json(
-            JSONObject().put("ok", true).put("revision", runtime.revision.get()),
+            JSONObject().put("ok", true).put("revision", runtime.revision.get())
+                .put("login_revision", runtime.accounts.revision)
+                .put("online_task_revision", runtime.onlineTasks.taskRevision)
+                .put("local_task_revision", runtime.localDecrypt.taskRevision)
+                .put("local_running", runtime.localDecrypt.isRunning())
+                .put("online_running", runtime.onlineTasks.isRunning()),
         )
         "/" -> staticAsset(session, "index.html")
         else -> when {
             path == "/img" -> imageProxy.serve(session)
-            path.startsWith("/download/") -> download(path)
+            path.startsWith("/download/") -> download(path, session.parameters["version"]?.singleOrNull())
             else -> staticAsset(session, path.removePrefix("/"))
         }
     }
@@ -61,27 +81,25 @@ internal class CoreRoutes(
             JSONObject()
                 .put("ok", true)
                 .put("local_url", "http://127.0.0.1:$port")
-                .put("lan_urls", org.json.JSONArray(ServerAddressProvider.lanUrls()))
+                .put("lan_urls", org.json.JSONArray(if (lanEnabled) ServerAddressProvider.lanUrls() else emptyList()))
                 .put("current_origin", origin.trimEnd('/'))
-                .put("lan_enabled", true),
+                .put("lan_enabled", lanEnabled)
+                .put("lan_requested", AppSettings.lanAccess(context)),
         )
     }
 
     private fun state(): NanoHTTPD.Response = HttpSupport.json(
         JSONObject()
-            .put("local", localBooksJson(runtime.cache.scanLocalBooks()))
-            .put("library", libraryBooksJson(runtime.cache.scanLibrary()))
+            .put("revision", runtime.revision.get())
+            .withCache(runtime.cache)
             .put("outputs", outputsJson(runtime.cache.listOutputs()))
-            .put("progress", runtime.localDecrypt.snapshot())
-            .put("revision", runtime.revision.get()),
+            .put("progress", runtime.localDecrypt.snapshot()),
     )
 
-    private fun download(path: String): NanoHTTPD.Response {
-        val rawName = path.removePrefix("/download/")
-        val name = java.net.URLDecoder.decode(rawName, "UTF-8")
-        val file = FileTools.directOutputFile(runtime.paths.output, name)
+    private fun download(path: String, version: String?): NanoHTTPD.Response {
+        RuntimePublication.requireRecovered(runtime.paths.root)
+        val file = resolveDownload(runtime.paths.output, path, version)
             ?: return HttpSupport.error("文件不存在", NanoHTTPD.Response.Status.NOT_FOUND)
-        if (!file.isFile) return HttpSupport.error("文件不存在", NanoHTTPD.Response.Status.NOT_FOUND)
         return HttpSupport.file(file, file.name)
     }
 
@@ -93,7 +111,7 @@ internal class CoreRoutes(
         }.getOrElse { System.currentTimeMillis().toString(36) }
     }
 
-    /** 入口页只改写一次，避免每次请求都对整页 HTML 跑正则。 */
+    /** 入口页只改写一次，避免每次请求都对 400KB HTML 跑正则。 */
     private val stampedIndex: ByteArray by lazy {
         val raw = context.assets.open("cwm_bundle/web/index.html").use { it.readBytes() }
         AssetVersioning.stamp(String(raw, Charsets.UTF_8), assetVersion).toByteArray(Charsets.UTF_8)

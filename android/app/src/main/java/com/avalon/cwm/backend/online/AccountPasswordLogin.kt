@@ -25,7 +25,8 @@ internal class AccountPasswordLogin(
 
     fun needVerifyCode(loginName: String): Boolean = verification(loginName) == LoginVerification.SECONDARY
 
-    fun sendCode(loginName: String) {
+    fun sendCode(loginName: String, requireCurrent: (String) -> Unit) = session.sendOnce {
+        requireCurrent(config.loginRevision)
         require(loginName.isNotBlank()) { "请填写账号" }
         if (verification(loginName) == LoginVerification.HUMAN) throw NeedHumanVerificationException()
         val timestamp = nowMillis()
@@ -37,7 +38,9 @@ internal class AccountPasswordLogin(
             if (config.isLatest) put("hashvalue", LatestLoginCrypto.verificationHash(getValue("account"), timestamp))
         }
         try {
+            requireCurrent(config.loginRevision)
             val response = request("signup/send_verify_code", parameters)
+            requireCurrent(config.loginRevision)
             if (config.isLatest) session.rememberCode(response)
         } catch (error: CiweimaoApiException) {
             val tip = if (error.code == "220008") "操作太频繁，请等 1-2 分钟再获取验证码"

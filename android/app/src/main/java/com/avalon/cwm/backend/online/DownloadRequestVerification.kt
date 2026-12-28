@@ -7,19 +7,25 @@ import org.json.JSONObject
  * operations: purchase/login/sign-in must never be replayed by this handler.
  */
 internal object DownloadRequestVerification {
-    private val handlers = ThreadLocal<(String, CiweimaoClientConfig, String) -> GeetestProof>()
+    private class Scope(
+        val handler: (String, CiweimaoClientConfig, String) -> GeetestProof,
+        val abort: (Exception) -> Unit,
+    )
+    private val handlers = ThreadLocal<Scope>()
     private val paths = setOf(
         "chapter/get_chapter_download_cmd", "chapter/download_cpt", "chapter/check_download_cpt",
     )
 
-    fun currentHandler(): ((String, CiweimaoClientConfig, String) -> GeetestProof)? = handlers.get()
+    fun currentHandler(): ((String, CiweimaoClientConfig, String) -> GeetestProof)? = handlers.get()?.handler
+    fun currentAbort(): ((Exception) -> Unit)? = handlers.get()?.abort
 
     fun <T> withHandler(
         handler: (String, CiweimaoClientConfig, String) -> GeetestProof,
+        abort: (Exception) -> Unit = {},
         block: () -> T,
     ): T {
         val previous = handlers.get()
-        handlers.set(handler)
+        handlers.set(Scope(handler, abort))
         return try { block() } finally {
             if (previous == null) handlers.remove() else handlers.set(previous)
         }
@@ -28,7 +34,7 @@ internal object DownloadRequestVerification {
     fun <T> withOptionalHandler(
         handler: ((String, CiweimaoClientConfig, String) -> GeetestProof)?,
         block: () -> T,
-    ): T = if (handler == null) block() else withHandler(handler, block)
+    ): T = if (handler == null) block() else withHandler(handler, block = block)
 
     fun request(
         account: String,
@@ -40,7 +46,7 @@ internal object DownloadRequestVerification {
         try {
             return perform(emptyMap())
         } catch (error: CiweimaoApiException) {
-            val handler = handlers.get()
+            val handler = currentHandler()
             val cleanPath = path.trimStart('/')
             if (error is CiweimaoAuthException || error.code != "310017" ||
                 !config.isLatest || cleanPath !in paths || handler == null ||
@@ -54,7 +60,7 @@ internal object DownloadRequestVerification {
             } catch (rejected: CiweimaoApiException) {
                 if (rejected.code == "310017") throw CiweimaoApiException(
                     rejected.code,
-                    "下载验证未被服务器接受，已停止；已购权限保留，不会重新购章",
+                    "下载验证未被服务器接受，已停止本次下载",
                     cleanPath,
                 )
                 throw rejected

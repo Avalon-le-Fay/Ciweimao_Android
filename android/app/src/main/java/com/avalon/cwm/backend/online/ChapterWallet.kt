@@ -6,8 +6,7 @@ import org.json.JSONObject
 /**
  * Official 2.9.365 MoneyBagActivity/PersonInfoItem display:
  * cookies = rest_hlb - rest_gift_hlb; tokens = rest_gift_hlb.
- * Subscriptions use rest_hlb, which ALREADY includes tokens.
- * Never add the two raw fields. The server chooses the actual debit split.
+ * The total already includes tokens. Prices in this app are for reference only.
  */
 data class ChapterWallet private constructor(
     val totalHlb: BigDecimal?,
@@ -45,9 +44,9 @@ data class ChapterWallet private constructor(
             // never display unknown components as zero or invent a conversion.
             val effectiveHlb = totalHlb.takeUnless { inconsistent }
             val error = when {
-                totalHlb == null -> "购章总可用余额缺失或无效"
-                inconsistent -> "余额数据不一致：代币超过总额，已禁止自动购章"
-                giftHlb == null -> "代币余额未知；总可用余额已读取"
+                totalHlb == null -> "总余额缺失或无效"
+                inconsistent -> "代币超过总额，请稍后重新查询余额"
+                giftHlb == null -> "已读取总余额，代币余额未知"
                 else -> null
             }
             return ChapterWallet(totalHlb, giftHlb, ordinaryHlb, effectiveHlb, error)

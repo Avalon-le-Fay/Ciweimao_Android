@@ -9,6 +9,7 @@ class CiweimaoClient(
     val config: CiweimaoClientConfig = CiweimaoClientConfig(),
 ) {
     private val transport = CiweimaoTransport(config)
+    internal val lastTransport: String? get() = transport.usage.backend
 
     internal fun call(
         path: String,
@@ -121,32 +122,16 @@ class CiweimaoClient(
         return shelves
     }
 
-    fun getShelfBooks(shelfId: String): JSONArray {
+    fun getShelfBooks(shelfId: String, warn: (String) -> Unit = {}): JSONArray {
         require(shelfId.isNotBlank()) { "shelf_id 不能为空" }
         val source = if (config.isLatest) {
-            val output = JSONArray()
-            val pageSize = 100
-            var page = 0
-            while (true) {
-                val pageItems = call(
+            collectShelfPages(warn) { page, pageSize ->
+                call(
                     "bookshelf/get_shelf_book_list_new",
-                    mapOf(
-                        "count" to pageSize,
-                        "order" to "last_read_time",
-                        "page" to page,
-                        "shelf_id" to shelfId,
-                    ),
+                    mapOf("count" to pageSize, "order" to "last_read_time", "page" to page, "shelf_id" to shelfId),
                     method = "POST",
-                ).getJSONObject("data").optJSONArray("book_list") ?: JSONArray()
-                for (index in 0 until pageItems.length()) {
-                    val item = pageItems.opt(index)
-                    if (item != null) output.put(item)
-                }
-                if (pageItems.length() < pageSize) break
-                page += 1
-                require(page < 20) { "书架分页超过 20 页安全上限" }
+                ).getJSONObject("data").getJSONArray("book_list")
             }
-            output
         } else {
             call(
                 "bookshelf/get_shelf_book_list",
@@ -178,14 +163,21 @@ class CiweimaoClient(
         return output
     }
 
-    fun getAllShelfBooks(): JSONArray {
+    fun getAllShelfBooks(warn: (String) -> Unit = {}): JSONArray {
         val output = JSONArray()
         val shelves = getShelfList()
         for (index in 0 until shelves.length()) {
             val shelfId = shelves.optJSONObject(index)
                 ?.opt("shelf_id")?.toString()?.trim().orEmpty()
             if (shelfId.isEmpty()) continue
-            val books = getShelfBooks(shelfId)
+            val books = try {
+                getShelfBooks(shelfId) { warn("书架 $shelfId：$it") }
+            } catch (error: CiweimaoAuthException) {
+                throw error
+            } catch (error: Exception) {
+                warn("书架 $shelfId 加载失败，" + stableOnlineError(error))
+                continue
+            }
             for (bookIndex in 0 until books.length()) output.put(books.get(bookIndex))
         }
         return output
@@ -204,7 +196,9 @@ class CiweimaoClient(
             ),
             method = "POST",
         )
-        return response.optJSONObject("data")?.optJSONObject("book_info")
+        val data = response.optJSONObject("data")
+        data?.requireMatchingBookId(bookId)
+        return data?.optJSONObject("book_info")?.apply { requireMatchingBookId(bookId) }
             ?: throw CiweimaoApiException(
                 response.opt("code")?.toString().orEmpty(),
                 "书籍信息为空（可能已下架或书号错误）",
@@ -215,11 +209,43 @@ class CiweimaoClient(
     /** Official purchase-page price/permission list (endpoint id 47). */
     fun getChapterPermissionList(bookId: String): JSONArray {
         require(bookId.isNotBlank()) { "book_id 不能为空" }
-        return call(
+        val data = call(
             "chapter/get_chapter_permission_list",
             mapOf("book_id" to bookId),
             method = "POST",
         ).optJSONObject("data")
-            ?.optJSONArray("chapter_permission_list") ?: JSONArray()
+        data?.requireMatchingBookId(bookId)
+        return data?.optJSONArray("chapter_permission_list")?.apply { requireMatchingBookIds(bookId) } ?: JSONArray()
     }
+}
+
+internal fun collectShelfPages(warn: (String) -> Unit, fetch: (Int, Int) -> JSONArray): JSONArray {
+    val books = JSONArray()
+    val seen = mutableSetOf<String>()
+    val pageSize = 100
+    for (page in 0 until 20) {
+        val items = try {
+            fetch(page, pageSize)
+        } catch (error: CiweimaoAuthException) {
+            throw error
+        } catch (error: Exception) {
+            if (page == 0) throw error
+            warn("第 ${page + 1} 页加载失败，仅显示已加载的书籍")
+            return books
+        }
+        val previous = books.length()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val book = item.optJSONObject("book_info") ?: item
+            val id = book.optString("book_id")
+            if (id.isNotBlank() && seen.add(id)) books.put(item)
+        }
+        if (items.length() < pageSize) return books
+        if (books.length() == previous) {
+            warn("返回重复页，已停止翻页")
+            return books
+        }
+    }
+    warn("已达到 20 页上限，可能还有未显示的书籍")
+    return books
 }

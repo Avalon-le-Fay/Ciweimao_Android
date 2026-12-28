@@ -12,9 +12,17 @@ __pycache__/
 .cache_config
 .cache_split_config
 .cache_source_mode
+.cache_source_paths
+.export_dir
 .export_auto_cleanup
 .export_favdirs
+.export_favdirs_hidden
+.exports/
 .import_favsrc
+cwm_runtime/
+cwm_runtime.work/
+.cwm-delete-*/
+cwm-outputs-*.zip
 /data/
 /output/
 

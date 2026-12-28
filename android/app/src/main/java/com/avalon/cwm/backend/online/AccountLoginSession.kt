@@ -3,12 +3,14 @@ package com.avalon.cwm.backend.online
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Official account context retained in memory across password, Geetest and code steps. */
 internal class AccountLoginSession {
     private var account = ""
     private var loginToken = ""
     private var toCode = ""
+    private val sendingCode = AtomicBoolean()
     private val uuid = "android" + UUID.randomUUID().toString()
 
     @Synchronized
@@ -37,6 +39,15 @@ internal class AccountLoginSession {
             require(account.isNotEmpty() && loginToken.isNotEmpty()) { "预登录响应缺少有效会话" }
         }
         return mapOf("account" to account, "login_token" to loginToken)
+    }
+
+    fun sendOnce(send: () -> Unit) {
+        require(sendingCode.compareAndSet(false, true)) { "验证码正在发送，请稍候" }
+        try {
+            send()
+        } finally {
+            sendingCode.set(false)
+        }
     }
 
     @Synchronized
@@ -84,7 +95,7 @@ internal object AccountLoginSessions {
     fun clear() { entries.values.forEach { it.session.clear() }; entries.clear() }
 
     private fun key(name: String, config: CiweimaoClientConfig): String {
-        val parts = listOf(name, config.appVersion, config.deviceToken, config.transportBackend) +
+        val parts = listOf(name, config.loginRevision, config.appVersion, config.deviceToken, config.transportBackend) +
             config.deviceProfile.toSortedMap().flatMap { listOf(it.key, it.value) }
         val canonical = parts.joinToString("") { it.length.toString() + ":" + it }
         return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))

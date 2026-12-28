@@ -25,6 +25,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.lifecycle.ViewModelProvider
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -36,8 +37,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import java.net.HttpURLConnection
-import java.net.URL
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -49,6 +48,7 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_WAIT_SECONDS = 60
         private const val PERMISSION_PREFS = "cwm_permission_prompts"
         private const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
+        private const val DOWNLOAD_PENDING = "download_pending"
         private const val DOWNLOAD_PREFS = "cwm_native_downloads"
         private const val DOWNLOAD_TREE_URI = "download_tree_uri"
     }
@@ -57,22 +57,12 @@ class MainActivity : AppCompatActivity() {
         Thread(task, "cwm-http-probe")
     }
 
-    private val rootCacheImporter = RootCacheImporter()
-    private data class PendingNativeDownload(
-        val namesJson: String? = null,
-        val optionsJson: String? = null,
-        val url: String? = null,
-        val filename: String? = null,
-        val mimeType: String? = null,
-        val coverBaseName: String? = null,
-    )
-
+    private var rootImportDialog: AlertDialog? = null
+    private val saveResultDialogs = mutableSetOf<AlertDialog>()
+    private lateinit var downloads: NativeDownloadState
     private lateinit var safDownloadController: SafDownloadController
 
-    @Volatile
-    private var pendingNativeDownload: PendingNativeDownload? = null
-
-    private val geetestDialog by lazy { GeetestDialog(this) }
+    private val geetestDialog = GeetestDialog(this)
     private lateinit var webView: WebView
     private val targetUrl = "http://$SERVER_HOST:$SERVER_PORT/"
 
@@ -146,11 +136,20 @@ class MainActivity : AppCompatActivity() {
     private val downloadTreeLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
-        val pending = pendingNativeDownload
-        pendingNativeDownload = null
+        downloads.onResult(uri)
+        if (::safDownloadController.isInitialized) handleDownloadTreeResult()
+    }
+
+    private fun downloadError(request: PendingNativeDownload?, message: String) {
+        val event = request?.event("error") ?: JSONObject().put("type", "error").put("batch", false)
+        downloads.dispatch(event.put("error", message))
+    }
+
+    private fun handleDownloadTreeResult() {
+        val (uri, pending) = downloads.takeResult() ?: return
         if (uri == null) {
-            sendNativeDownloadEvent(JSONObject().put("type", "error").put("batch", pending?.namesJson != null).put("error", "已取消选择下载目录"))
-            return@registerForActivityResult
+            downloadError(pending, "已取消选择下载目录")
+            return
         }
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         try {
@@ -161,28 +160,32 @@ class MainActivity : AppCompatActivity() {
             sendNativeDownloadDirectory(uri)
             if (pending != null) startPendingNativeDownload(uri, pending)
         } catch (error: Throwable) {
-            sendNativeDownloadEvent(
-                JSONObject().put("type", "error")
-                    .put("batch", pending?.namesJson != null)
-                    .put("error", error.message ?: "无法保存目录授权"),
-            )
+            downloadError(pending, error.message ?: "无法保存目录授权")
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Keep potentially large lists out of the saved-state transaction.
+        outState.putBoolean(DOWNLOAD_PENDING, downloads.hasPendingDownload)
+        super.onSaveInstanceState(outState)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        downloads = ViewModelProvider(this)[NativeDownloadState::class.java]
+        if (savedInstanceState?.getBoolean(DOWNLOAD_PENDING) == true && !downloads.hasPendingDownload) {
+            Toast.makeText(this, "应用进程已重启，请重新选择文件并保存", Toast.LENGTH_LONG).show()
+        }
 
         configureEdgeToEdgeWindow()
         setContentView(R.layout.activity_main)
 
         val root = findViewById<android.view.View>(R.id.root)
         webView = findViewById(R.id.webView)
-        safDownloadController = SafDownloadController(
-            applicationContext,
-            EmbeddedServer.nativeToken,
-            ::sendNativeDownloadEvent,
-        )
+        safDownloadController = downloads.controller(applicationContext)
+        downloads.listen(::sendNativeDownloadEvent)
+        handleDownloadTreeResult()
         configureWebView()
         applyWindowInsets(root)
         configureBackNavigation()
@@ -495,6 +498,14 @@ class MainActivity : AppCompatActivity() {
 
     private inner class RootImportBridge {
         @JavascriptInterface
+        fun dismissGeetest(sessionId: String) {
+            if (destroyed || !trustedBridgePage || sessionId.length != 48) return
+            runOnUiThread {
+                if (!destroyed && isTrustedLocalPage()) geetestDialog.dismissIfCurrent(sessionId)
+            }
+        }
+
+        @JavascriptInterface
         fun showGeetest(optionsJson: String) {
             if (optionsJson.length > 4096 || destroyed || !trustedBridgePage) return
             runOnUiThread {
@@ -573,14 +584,14 @@ class MainActivity : AppCompatActivity() {
         fun saveCoverImage(url: String, baseName: String) {
             runOnUiThread {
                 if (destroyed || !isTrustedLocalPage()) {
-                    sendNativeDownloadEvent(
+                    downloads.dispatch(
                         JSONObject().put("type", "error").put("batch", false)
                             .put("error", "封面下载只能从本应用本地页面发起"),
                     )
                     return@runOnUiThread
                 }
                 if (url.isBlank() || !isTrustedLocalUrl(url)) {
-                    sendNativeDownloadEvent(
+                    downloads.dispatch(
                         JSONObject().put("type", "error").put("batch", false).put("error", "封面地址无效"),
                     )
                     return@runOnUiThread
@@ -601,7 +612,11 @@ class MainActivity : AppCompatActivity() {
         fun chooseNativeDownloadDirectory() {
             runOnUiThread {
                 if (!destroyed && isTrustedLocalPage()) {
-                    downloadTreeLauncher.launch(savedDownloadTreeUri())
+                    try {
+                        downloads.launch(null) { downloadTreeLauncher.launch(savedDownloadTreeUri()) }
+                    } catch (error: Exception) {
+                        downloadError(null, error.message ?: "无法打开目录选择器")
+                    }
                 }
             }
         }
@@ -609,17 +624,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun downloadOutputs(namesJson: String, optionsJson: String) {
             runOnUiThread {
+                val request = PendingNativeDownload(namesJson = namesJson, optionsJson = optionsJson)
                 if (destroyed || !isTrustedLocalPage()) {
-                    sendNativeDownloadEvent(
-                        JSONObject().put("type", "error")
-                            .put("batch", true)
-                            .put("error", "原生下载只能从本应用本地页面发起"),
-                    )
+                    downloadError(request, "原生下载只能从本应用本地页面发起")
                     return@runOnUiThread
                 }
-                requestNativeDownload(
-                    PendingNativeDownload(namesJson = namesJson, optionsJson = optionsJson),
-                )
+                requestNativeDownload(request)
             }
         }
 
@@ -662,42 +672,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun startRootImport(databasePath: String, booksPath: String, keysPath: String) {
+        fun confirmRootImport(id: String) {
             runOnUiThread {
-                if (destroyed || !::webView.isInitialized || !isTrustedLocalPage()) {
-                    sendRootImportFailure("Root 导入只能从本应用的本地页面发起")
+                if (destroyed || isFinishing || !::webView.isInitialized || !isTrustedLocalPage()) {
                     return@runOnUiThread
                 }
-                if (rootCacheImporter.isBusy()) {
-                    sendRootImportFailure("已有 Root 导入任务正在运行")
+                fun reply(error: String) {
+                    if (destroyed || isFinishing || !isTrustedLocalPage()) return
+                    webView.evaluateJavascript(
+                        "window.cwmConfirmRootImport && window.cwmConfirmRootImport(" +
+                            JSONObject.quote(id) + "," + JSONObject.quote(error) + ");",
+                        null,
+                    )
+                }
+                if (rootImportDialog?.isShowing == true) {
+                    reply("已有 Root 导入正在等待确认")
                     return@runOnUiThread
                 }
-
+                // The page submits its original paths to the same backend as a browser.
+                // The HTTP handler owns the staged files even if this window goes away.
                 val dialog = AlertDialog.Builder(this@MainActivity)
                     .setTitle("允许 Root 读取刺猬猫缓存？")
                     .setMessage(
-                        "将调用 su，并由 Magisk、KernelSU 或其他超级用户管理器请求授权。\n\n" +
-                            "Root 只会：\n" +
-                            "1. 临时停止刺猬猫，避免数据库复制不完整；\n" +
-                            "2. 读取你填写的数据库、章节和密钥；\n" +
-                            "3. 复制到本应用缓存，导入后删除暂存。\n\n" +
-                            "不会以 Root 身份运行本地服务，也不会执行网页传入的任意命令。",
+                        "请先关闭刺猬猫，复制期间不要重新打开。\n\n" +
+                            "授权后将通过 su 读取指定的数据库、章节和密钥，复制到本应用缓存。" +
+                            "如果检测到数据库或日志发生变化，本次导入将停止。导入结束后会清理暂存文件。\n\n" +
+                            "此操作不会停止刺猬猫或修改原缓存。",
                     )
-                    .setPositiveButton("继续并请求 Root") { _, _ ->
-                        beginRootImport(databasePath, booksPath, keysPath)
-                    }
-                    .setNegativeButton("取消") { _, _ ->
-                        sendRootImportFailure("已取消 Root 导入")
-                    }
+                    .setPositiveButton("继续并请求 Root") { _, _ -> reply("") }
+                    .setNegativeButton("取消") { _, _ -> reply("已取消 Root 导入") }
                     .create()
-                dialog.setOnCancelListener { sendRootImportFailure("已取消 Root 导入") }
+                dialog.setOnCancelListener { reply("已取消 Root 导入") }
+                dialog.setOnDismissListener { rootImportDialog = null }
+                rootImportDialog = dialog
                 dialog.show()
             }
-        }
-
-        @JavascriptInterface
-        fun cleanupRootImport(token: String) {
-            rootCacheImporter.cleanup(token)
         }
     }
 
@@ -707,25 +716,23 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("\\s+"), " ").trim().take(60).ifBlank { "封面" }
 
     private fun requestNativeDownload(request: PendingNativeDownload) {
-        if (pendingNativeDownload != null) {
-            sendNativeDownloadEvent(
-                JSONObject().put("type", "error").put("batch", request.namesJson != null).put("error", "已有原生下载正在等待选择目录"),
-            )
-            return
-        }
-        val treeUri = savedDownloadTreeUri()
-        if (treeUri == null) {
-            pendingNativeDownload = request
-            downloadTreeLauncher.launch(null)
-        } else {
-            startPendingNativeDownload(treeUri, request)
+        try {
+            check(!downloads.choosing) { "已有目录选择器正在等待操作" }
+            val treeUri = savedDownloadTreeUri()
+            if (treeUri == null) {
+                downloads.launch(request) { downloadTreeLauncher.launch(null) }
+            } else {
+                startPendingNativeDownload(treeUri, request)
+            }
+        } catch (error: Exception) {
+            downloadError(request, error.message ?: "无法开始保存")
         }
     }
 
     private fun startPendingNativeDownload(treeUri: Uri, request: PendingNativeDownload) {
         when {
             request.namesJson != null && request.optionsJson != null -> {
-                safDownloadController.downloadOutputs(treeUri, request.namesJson, request.optionsJson)
+                safDownloadController.downloadOutputs(treeUri, request)
             }
             request.url != null && request.coverBaseName != null -> {
                 safDownloadController.downloadCover(treeUri, request.url, request.coverBaseName)
@@ -738,9 +745,7 @@ class MainActivity : AppCompatActivity() {
                     request.mimeType,
                 )
             }
-            else -> sendNativeDownloadEvent(
-                JSONObject().put("type", "error").put("batch", request.namesJson != null).put("error", "原生下载请求无效"),
-            )
+            else -> downloadError(request, "原生下载请求无效")
         }
     }
 
@@ -787,51 +792,37 @@ class MainActivity : AppCompatActivity() {
     private fun sendNativeDownloadEvent(payload: JSONObject) {
         runOnUiThread {
             if (destroyed || !::webView.isInitialized) return@runOnUiThread
+            fun notifyPreviousPage() {
+                if (destroyed || isFinishing) return
+                val text = previousDownloadMessage(payload) ?: return
+                if ((payload.optJSONArray("saved_names")?.length() ?: 0) > 0) {
+                    val dialog = AlertDialog.Builder(this)
+                        .setTitle("部分文件未保存")
+                        .setMessage(text)
+                        .setPositiveButton("知道了", null)
+                        .create()
+                    dialog.setOnDismissListener {
+                        saveResultDialogs.remove(dialog)
+                        if (!destroyed) downloads.displayed(payload)
+                    }
+                    saveResultDialogs += dialog
+                    dialog.show()
+                    return
+                }
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+                downloads.displayed(payload)
+            }
+            if (!isTrustedLocalPage()) {
+                notifyPreviousPage()
+                return@runOnUiThread
+            }
             webView.evaluateJavascript(
-                "window.cwmNativeDownloadResult && window.cwmNativeDownloadResult($payload);",
-                null,
-            )
-        }
-    }
-
-    private fun beginRootImport(databasePath: String, booksPath: String, keysPath: String) {
-        rootCacheImporter.start(
-            context = applicationContext,
-            databaseInput = databasePath,
-            booksInput = booksPath,
-            keysInput = keysPath,
-            callback = object : RootCacheImporter.Callback {
-                override fun onSuccess(session: RootCacheImporter.Session) {
-                    val payload = JSONObject()
-                        .put("ok", true)
-                        .put("token", session.token)
-                        .put("db_path", session.databasePath)
-                        .put("books_path", session.booksPath)
-                        .put("keys_path", session.keysPath)
-                    sendRootImportResult(payload)
+                "Boolean(window.cwmNativeDownloadResult && window.cwmNativeDownloadResult($payload));",
+            ) { handled ->
+                if (!destroyed && !isFinishing) {
+                    if (handled == "true") downloads.displayed(payload) else notifyPreviousPage()
                 }
-
-                override fun onFailure(message: String) {
-                    sendRootImportFailure(message)
-                }
-            },
-        )
-    }
-
-    private fun sendRootImportFailure(message: String) {
-        sendRootImportResult(
-            JSONObject()
-                .put("ok", false)
-                .put("error", message),
-        )
-    }
-
-    private fun sendRootImportResult(payload: JSONObject) {
-        runOnUiThread {
-            if (destroyed || !::webView.isInitialized) return@runOnUiThread
-            val script =
-                "window.cwmRootImportResult && window.cwmRootImportResult(${payload});"
-            webView.evaluateJavascript(script, null)
+            }
         }
     }
 
@@ -888,6 +879,8 @@ class MainActivity : AppCompatActivity() {
         if (exitRequested) return
         exitRequested = true
         destroyed = true
+        rootImportDialog?.dismiss()
+        rootImportDialog = null
         geetestDialog.dismiss()
         trustedBridgePage = false
         probeWorker.shutdownNow()
@@ -904,13 +897,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun waitServerThenLoad() {
         probeWorker.execute {
-            val ready = waitHttpReady(targetUrl, MAX_WAIT_SECONDS)
+            val ready = waitHttpReady(MAX_WAIT_SECONDS)
             if (destroyed) return@execute
 
             runOnUiThread {
                 if (destroyed) return@runOnUiThread
-                if (ready) {
-                    EmbeddedServer.markReady()
+                if (ready != null && EmbeddedServer.markReady(ready)) {
                     webView.loadUrl(targetUrl)
                 } else {
                     showFailurePage(
@@ -929,34 +921,20 @@ class MainActivity : AppCompatActivity() {
         waitServerThenLoad()
     }
 
-    private fun waitHttpReady(url: String, maxSeconds: Int): Boolean {
-        repeat(maxSeconds) { attempt ->
-            if (destroyed) return false
-            if (EmbeddedServer.state == EmbeddedServer.State.FAILED) return false
+    private fun waitHttpReady(maxSeconds: Int): String? {
+        repeat(maxSeconds) {
+            if (destroyed) return null
+            if (EmbeddedServer.state == EmbeddedServer.State.FAILED) return null
 
-            var connection: HttpURLConnection? = null
-            try {
-                connection = URL(url).openConnection() as HttpURLConnection
-                connection.connectTimeout = 1000
-                connection.readTimeout = 1500
-                connection.requestMethod = "GET"
-                connection.useCaches = false
-
-                val code = connection.responseCode
-                if (code in 200..499) return true
-            } catch (t: Throwable) {
-                Log.d(TAG, "Probe ${attempt + 1}/$maxSeconds: ${t.message}")
-            } finally {
-                connection?.disconnect()
-            }
+            EmbeddedServer.probeInstance()?.let { return it }
 
             try {
                 Thread.sleep(1000)
             } catch (_: InterruptedException) {
-                return false
+                return null
             }
         }
-        return false
+        return null
     }
 
     private fun hasBroadStorageAccess(): Boolean {
@@ -1125,10 +1103,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        geetestDialog.dismiss()
+        rootImportDialog?.dismiss()
+        rootImportDialog = null
         exitDialog?.dismiss()
         exitDialog = null
         probeWorker.shutdownNow()
-        if (::safDownloadController.isInitialized) safDownloadController.close()
+        downloads.detach()
+        saveResultDialogs.toList().forEach { it.dismiss() }
+        saveResultDialogs.clear()
         persistWebViewCookies()
         if (::webView.isInitialized) {
             webView.stopLoading()

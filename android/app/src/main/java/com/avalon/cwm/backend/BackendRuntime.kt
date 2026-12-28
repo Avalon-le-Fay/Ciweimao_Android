@@ -20,7 +20,10 @@ class BackendRuntime(
     val paths = initialize("初始化运行目录") {
         RuntimePaths(context.applicationContext)
     }
-    val revision = AtomicLong(0)
+    val instanceId = java.util.UUID.randomUUID().toString()
+    @Volatile internal var stopped = false
+        private set
+    val revision = AtomicLong(System.currentTimeMillis())
     val web = initialize("初始化通用网络客户端") {
         WebContentClient()
     }
@@ -71,6 +74,17 @@ class BackendRuntime(
             },
             onChanged = ::bumpRevision,
         )
+    }
+
+    fun outputGenerationRunning(): Boolean = localDecrypt.isRunning() || onlineTasks.isRunning()
+
+    fun close() {
+        stopped = true
+        accounts.stop()
+        onlineTasks.stop()
+        localDecrypt.stop()
+        cache.stop()
+        outputs.close()
     }
 
     fun bumpRevision(): Long = revision.incrementAndGet()

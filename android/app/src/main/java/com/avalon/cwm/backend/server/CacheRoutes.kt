@@ -15,12 +15,18 @@ internal class CacheRoutes(
     ): NanoHTTPD.Response = when (path) {
         "/api/sources" -> sources()
         "/api/probe" -> probe(session)
-        "/api/sources/fav/add" -> addFavourite(session)
-        "/api/sources/fav/remove" -> removeFavourite(session)
-        "/api/import" -> importCache(session)
-        "/api/import/refresh" -> refreshImport()
-        "/api/root_import" -> rootImport(session)
+        "/api/sources/fav/add" -> updateFavourite(session, add = true)
+        "/api/sources/fav/remove" -> updateFavourite(session, add = false)
+        "/api/import" -> runtime.localDecrypt.runWhileIdle(emptyList()) { importCache(session) }
+        "/api/import/refresh" -> try {
+            runtime.localDecrypt.runWhileIdle(emptyList()) { refreshImport(session) }
+        } catch (_: NoSavedSource) {
+            HttpSupport.error("尚未保存导入来源，请先在「导入缓存」中成功导入一次",
+                extra = JSONObject().put("no_source", true))
+        }
+        "/api/root_import" -> runtime.localDecrypt.runWhileIdle(emptyList()) { rootImport(session) }
         "/api/decrypt" -> decrypt(session)
+        "/api/cache/delete/plan" -> planDelete(session)
         "/api/cache/delete" -> deleteCache(session)
         "/api/progress" -> HttpSupport.json(runtime.localDecrypt.snapshot())
         "/api/library/refresh" -> libraryRefresh()
@@ -28,8 +34,7 @@ internal class CacheRoutes(
     }
 
     private fun sources(): NanoHTTPD.Response {
-        val saved = runtime.cache.savedCombined()
-        val favourites = runtime.cache.favouriteSources()
+        val (mode, saved, split, favourites) = runtime.cache.sourceSettings()
         val candidates = buildList {
             if (saved.isNotBlank()) add(saved)
             favourites.forEach { if (it != saved) add(it) }
@@ -37,7 +42,9 @@ internal class CacheRoutes(
         return HttpSupport.json(
             JSONObject()
                 .put("saved", saved)
-                .put("saved_split", runtime.cache.savedSplit())
+                .put("source_mode", mode)
+                .put("favourites", JSONArray(favourites))
+                .put("saved_split", split)
                 .put(
                     "sources",
                     JSONArray(candidates.map { runtime.cache.probeCombined(it).toJson() }),
@@ -60,101 +67,54 @@ internal class CacheRoutes(
         return HttpSupport.json(JSONObject().put("ok", true).put("info", source.toJson()))
     }
 
-    private fun addFavourite(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val path = HttpSupport.requestJson(session).optString("path").trim().trimEnd('/')
-        require(path.isNotEmpty()) { "路径不能为空" }
-        val values = runtime.cache.favouriteSources()
-        if (path !in values) values += path
-        return HttpSupport.json(
-            JSONObject().put("ok", true).put(
-                "dirs",
-                JSONArray(runtime.cache.saveFavouriteSources(values)),
-            ),
-        )
-    }
-
-    private fun removeFavourite(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val path = HttpSupport.requestJson(session).optString("path").trim().trimEnd('/')
-        val values = runtime.cache.favouriteSources().filterNot { it == path }
-        val saved = runtime.cache.saveFavouriteSources(values)
-        if (runtime.cache.savedCombined().trimEnd('/') == path) {
-            runtime.cache.clearSavedCombined()
-        }
+    private fun updateFavourite(session: NanoHTTPD.IHTTPSession, add: Boolean): NanoHTTPD.Response {
+        val path = HttpSupport.requestJson(session).opt("path") as? String
+            ?: throw IllegalArgumentException("路径不能为空")
+        val saved = runtime.cache.updateFavouriteSource(path, add)
+        runtime.bumpRevision()
         return HttpSupport.json(JSONObject().put("ok", true).put("dirs", JSONArray(saved)))
     }
 
     private fun importCache(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val payload = HttpSupport.requestJson(session)
+        require(!payload.has("save_paths") && payload.optString("source_mode", "split") == "split") {
+            "导入页面已更新，请刷新后重试"
+        }
         val path = payload.optString("path").trim()
         val result = if (path.isNotEmpty()) {
             runtime.cache.importCombined(path)
         } else {
             val split = splitPaths(payload)
-            if (split.any(String::isBlank)) {
-                return HttpSupport.error("分散导入需要同时填写数据库、加密章节和密钥三个路径")
-            }
-            runtime.cache.importSplit(
-                split[0],
-                split[1],
-                split[2],
-                payload.optJSONObject("save_paths"),
-                sourceMode = payload.optString("source_mode", "split"),
-            )
+            require(split.none(String::isBlank)) { "分散导入需要同时填写数据库、加密章节和密钥三个路径" }
+            val resolved = requireNotNull(payload.optJSONObject("expected_resolved")) { "请先重新检测分散路径" }
+            runtime.cache.importSplit(split[0], split[1], split[2], expectedResolved = resolved)
         }
         runtime.bumpRevision()
         return HttpSupport.json(JSONObject().put("ok", true).put("result", result))
     }
 
-    private fun refreshImport(): NanoHTTPD.Response {
+    private class NoSavedSource : IllegalStateException()
+
+    private fun refreshImport(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        // File-changing routes are serialized. Check the saved import, not the changing
+        // contents of the source that the user is explicitly trying to refresh.
         val mode = runtime.cache.sourceMode()
-        val result = when (mode) {
-            "combined" -> {
-                val source = runtime.cache.savedCombined()
-                if (source.isBlank()) return HttpSupport.error("没有保存的单目录导入来源")
-                runtime.cache.importCombined(source)
-            }
-            "root_split" -> {
-                val saved = runtime.cache.savedSplit()
-                val split = splitPaths(saved)
-                if (split.any(String::isBlank)) {
-                    return HttpSupport.error("没有完整保存的 Root 分散导入路径")
-                }
-                rootImportAndMerge(split[0], split[1], split[2])
-            }
-            "split" -> {
-                val saved = runtime.cache.savedSplit()
-                val split = splitPaths(saved)
-                if (split.any(String::isBlank)) {
-                    return HttpSupport.error("没有完整保存的分散导入路径")
-                }
-                val source = runtime.cache.probeSplit(split[0], split[1], split[2])
-                if (source.ok) {
-                    runtime.cache.importSplit(split[0], split[1], split[2], saved)
-                } else {
-                    rootImportAndMerge(split[0], split[1], split[2])
-                }
-            }
-            else -> return HttpSupport.error(
-                "尚未保存导入来源；请先在「导入缓存」中成功导入一次",
-                extra = JSONObject().put("no_source", true),
-            )
-        }
+        if (mode.isBlank()) throw NoSavedSource()
+        HttpSupport.requestJson(session).requireRefreshSource(mode, runtime.cache.refreshRevision())
+        val result = runtime.cache.refreshSaved(::rootImportAndMerge)
+            ?: throw NoSavedSource()
         runtime.bumpRevision()
         return HttpSupport.json(
             JSONObject()
                 .put("ok", true)
                 .put("result", result)
-                .put("local", localBooksJson(runtime.cache.scanLocalBooks()))
-                .put("library", libraryBooksJson(runtime.cache.scanLibrary()))
-                .put("source_mode", mode),
+                .withCache(runtime.cache),
         )
     }
 
     private fun rootImport(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val split = splitPaths(HttpSupport.requestJson(session))
-        if (split.any(String::isBlank)) {
-            return HttpSupport.error("Root 导入需要同时填写数据库、加密章节和密钥三个路径")
-        }
+        require(split.none(String::isBlank)) { "Root 导入需要同时填写数据库、加密章节和密钥三个路径" }
         val result = rootImportAndMerge(split[0], split[1], split[2])
         runtime.bumpRevision()
         return HttpSupport.json(JSONObject().put("ok", true).put("result", result))
@@ -166,7 +126,7 @@ internal class CacheRoutes(
         keysPath: String,
     ): JSONObject {
         val staged = JSONObject(
-            RootImportGateway.importForHttp(databasePath, booksPath, keysPath),
+            RootImportGateway.importForHttp(databasePath, booksPath, keysPath) { runtime.stopped },
         )
         if (!staged.optBoolean("ok")) {
             throw IllegalStateException(staged.optString("error", "Root 复制失败"))
@@ -189,37 +149,59 @@ internal class CacheRoutes(
     }
 
     private fun decrypt(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val ids = jsonArrayValues(HttpSupport.requestJson(session).optJSONArray("ids"))
+        val payload = HttpSupport.requestJson(session)
+        val revision = payload.opt("cache_revision") as? String
+            ?: return HttpSupport.error("缺少缓存批次，请刷新页面后重新选择")
+        val ids = jsonArrayValues(payload.optJSONArray("ids"))
             .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
         if (ids.isEmpty()) return HttpSupport.error("未提供书籍 ID")
-        runtime.localDecrypt.enqueue(ids)
+        val queued = runtime.cache.withRevision(revision) { runtime.localDecrypt.enqueue(ids) }
+        if (queued.isEmpty()) return HttpSupport.error("所选书籍已在队列中")
         return HttpSupport.json(
-            JSONObject().put("ok", true).put("queued", JSONArray(ids)),
+            JSONObject().put("ok", true).put("queued", JSONArray(queued)),
         )
     }
 
+    private fun planDelete(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        val payload = HttpSupport.requestJson(session)
+        val ids = jsonArrayValues(payload.optJSONArray("ids"))
+        val version = runtime.cache.planDelete(ids, payload.optString("cache_revision"))
+        return HttpSupport.json(JSONObject().put("ok", true)
+            .put("source_version", version.identity)
+            .put("source_encrypted_chapters", version.chapterCount)
+            .put("source_keys", version.keyFiles.size)
+            .put("resolved", version.source.resolved()))
+    }
+
     private fun deleteCache(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val ids = jsonArrayValues(HttpSupport.requestJson(session).optJSONArray("ids"))
+        val payload = HttpSupport.requestJson(session)
+        val revision = payload.opt("cache_revision") as? String
+            ?: return HttpSupport.error("缺少缓存批次，请刷新页面后重新确认删除")
+        val ids = jsonArrayValues(payload.optJSONArray("ids"))
             .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
             .distinct()
         if (ids.isEmpty()) return HttpSupport.error("未提供书籍 ID")
-        val result = runtime.localDecrypt.runWhileIdle(ids) {
-            runtime.cache.deleteLocalBooks(ids)
+        val localOnly = if (!payload.has("local_only")) false else payload.opt("local_only") as? Boolean
+            ?: return HttpSupport.error("删除范围无效，请重新确认")
+        val result = try {
+            runtime.localDecrypt.runWhileIdle(ids) {
+                runtime.cache.deleteLocalBooks(ids, revision, localOnly, payload.opt("source_version") as? String)
+            }
+        } finally {
+            // Partial failure can change the deletion scope or invalidate a previous snapshot.
+            runtime.bumpRevision()
         }
-        runtime.bumpRevision()
         return HttpSupport.json(
             result
                 .put("ok", true)
-                .put("local", localBooksJson(runtime.cache.scanLocalBooks()))
-                .put("library", libraryBooksJson(runtime.cache.scanLibrary())),
+                .withCache(runtime.cache),
         )
     }
 
     private fun libraryRefresh(): NanoHTTPD.Response = HttpSupport.json(
         JSONObject()
             .put("ok", true)
-            .put("library", libraryBooksJson(runtime.cache.scanLibrary()))
-            .put("local", localBooksJson(runtime.cache.scanLocalBooks())),
+            .withCache(runtime.cache),
     )
 
     private fun splitPaths(payload: JSONObject): List<String> = listOf(
@@ -227,4 +209,12 @@ internal class CacheRoutes(
         payload.optString("books_path").trim(),
         payload.optString("keys_path").trim(),
     )
+}
+
+internal fun JSONObject.requireRefreshSource(mode: String, revision: String) {
+    val displayed = opt("cache_revision") as? String
+    require(mode.isNotBlank() && opt("source_mode") == mode && displayed != null &&
+        displayed.substringBefore('.', "") == revision && displayed.substringAfter('.', "").isNotBlank()) {
+        "导入来源或批次已变化，请重新加载页面并核对来源"
+    }
 }

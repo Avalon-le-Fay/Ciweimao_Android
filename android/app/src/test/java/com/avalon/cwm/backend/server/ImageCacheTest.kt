@@ -88,6 +88,15 @@ class ImageCacheTest {
     }
 
     @Test
+    fun anErrorPagePreviouslyCachedAsJpegIsEvicted() {
+        val directory = temporary.newFolder()
+        val name = key("error")
+        ImageDiskCache(directory).put(name, ImageData("image/jpeg", "<html>busy</html>".toByteArray()))
+        assertNull(ImageDiskCache(directory).get(name))
+        assertTrue(directory.listFiles()!!.isEmpty())
+    }
+
+    @Test
     fun abandonedTemporaryFilesAreRemovedAndNeverServed() {
         val directory = temporary.newFolder()
         val name = key("a")

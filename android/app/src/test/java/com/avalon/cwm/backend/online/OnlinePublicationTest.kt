@@ -1,0 +1,160 @@
+package com.avalon.cwm.backend.online
+
+import com.avalon.cwm.backend.core.Book
+import com.avalon.cwm.backend.core.ChapterAccess
+import com.avalon.cwm.backend.core.RuntimePaths
+import com.avalon.cwm.backend.export.EpubWriter
+import com.avalon.cwm.backend.net.WebContentClient
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class OnlinePublicationTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val paths by lazy { RuntimePaths(temp.newFolder()) }
+    private val images = mutableMapOf<String, ByteArray>()
+    private val downloader by lazy {
+        val web = WebContentClient()
+        OnlineBookDownloader(paths, OnlineAccountRepository(temp.root.resolve("account"), null), web,
+            EpubWriter { images.getValue(it) })
+    }
+    private val txt get() = paths.output.resolve("Sample.txt")
+    private val epub get() = paths.output.resolve("Sample.epub")
+    private val cache get() = paths.outputCache.resolve("10").apply { mkdirs() }
+
+    private fun assemble(vararg contents: String?): OnlineBookResult {
+        val ordered = contents.indices.map {
+            OrderedOnlineChapter(it + 1, "Vol", (it + 1).toString(), "Heading", ChapterAccess.FREE)
+        }
+        val responses = ordered.associate { c ->
+            val text = contents[c.sequence - 1]
+            c.chapterId to ChapterFetchResult(c, "Heading", text, if (text == null) "error" else "ok")
+        }
+        return downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", ordered, responses,
+            cache, paths.imageCache.resolve("Sample"), 0, null)
+    }
+
+    @Test fun pureImageChapterCommitsTheResumePairOnlyTogetherWithItsIllustration() {
+        val url = "missing.png"
+        val body = "<img src='$url'>"
+        writeChapterCache(cache, "1", "Old", "old chapter")
+        assemble("old chapter")
+        val original = epub.readBytes()
+        for (empty in listOf("<style>p { color:red }</style>", "该章节审核未通过", "<img src=''>")) {
+            assertThrows(CiweimaoException::class.java) { assemble(empty) }
+        }
+        assertThrows(IllegalStateException::class.java) { assemble(body) }
+        assertEquals("Old" to "old chapter", readChapterCache(cache, "1"))
+        assertArrayEquals(original, epub.readBytes())
+        assertTrue(txt.readText().contains("old chapter"))
+        images[url] = com.avalon.cwm.validPng()
+        assertEquals(1, assemble(body).got)
+        assertEquals("Heading" to body, readChapterCache(cache, "1"))
+        assertTrue(txt.readText().contains(body))
+    }
+
+    @Test fun longUnicodeTitlesKeepTheirOriginalHeadingAndHaveDistinctWritableNames() {
+        val title = "章".repeat(45) + "🌒".repeat(60)
+        val ordered = (1..3).map {
+            OrderedOnlineChapter(it, "Vol", it.toString(), title, ChapterAccess.FREE)
+        }
+        val fetched = ordered.associate { c ->
+            val heading = if (c.sequence == 3) title + "终" else title
+            c.chapterId to ChapterFetchResult(c, heading, "<NPC>", "ok")
+        }
+        val book = Book(10, title)
+        val stem = book.safeName
+        assertTrue(stem.toByteArray().size <= 150)
+        assertEquals(3, downloader.assembleOutputs({}, book, stem, ordered, fetched,
+            cache, paths.imageCache.resolve(stem), 0, null).got)
+        assertTrue(paths.output.resolve("$stem.txt").readText().contains(title + "终"))
+        assertTrue(paths.output.resolve("$stem.epub").length() > 0)
+        val parts = paths.chapterOutput.resolve(stem).listFiles()!!
+        assertEquals(3, parts.size)
+        assertTrue(parts.all { it.name.toByteArray().size <= 255 && it.readText().contains("<NPC>") })
+    }
+
+    @Test fun failedOrIncompleteBookNeverReplacesAnExistingEdition() {
+        assertEquals(2, assemble("first", "last").got)
+        val oldText = txt.readText()
+        val oldEpub = epub.readBytes()
+        assertThrows(CiweimaoException::class.java) { assemble(null) }
+        assertThrows(IllegalStateException::class.java) { assemble("first", null) }
+        assertEquals(oldText, txt.readText())
+        assertArrayEquals(oldEpub, epub.readBytes())
+        val files = paths.chapterOutput.resolve("Sample").listFiles()!!
+        assertEquals(setOf("first", "last"), files.map { it.readText().trim() }.toSet())
+    }
+
+    @Test fun failedRefreshCannotReportPreviouslyCachedOrWhitespaceAsNewText() {
+        writeChapterCache(cache, "1", "Heading", "previous")
+        assertThrows(CiweimaoException::class.java) { assemble(null) }
+        assertThrows(CiweimaoException::class.java) { assemble("  \n　") }
+        assertFalse(txt.exists())
+        assertFalse(epub.exists())
+        assertEquals("previous", readChapterCache(cache, "1")?.second)
+    }
+
+    @Test fun firstPartialEditionAlsoIdentifiesTheMissingChapterResponse() {
+        val result = assemble("有效首章", null)
+        assertEquals(1, result.got)
+        assertEquals(1, result.failed)
+        assertTrue(result.completionMessage().contains("章节响应不完整"))
+        assertEquals(ChapterFailure.RESPONSE.description, result.toJson().getString("first_failure"))
+    }
+
+    @Test fun rejectedResumeOrBatchFailureKeepsTheCompleteEditionAndReportsActualReasons() {
+        assemble("一个完整的章节")
+        val original = epub.readBytes()
+        writeChapterCache(cache, "1", "Heading", "一个完整的章节")
+        cache.resolve("1.txt").writeText("一")
+        val rows = (1..10).map { OrderedOnlineChapter(it, "Vol", it.toString(), "Heading", ChapterAccess.FREE) }
+        fun errorFor(chapters: List<OrderedOnlineChapter>, batch: Map<String, ChapterFetchResult>) =
+            assertThrows(CiweimaoException::class.java) {
+                downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", chapters, batch,
+                    cache, paths.imageCache.resolve("Sample"), 0, null)
+            }.message.orEmpty()
+        val skipped = mapOf("1" to ChapterFetchResult(rows.first(), null, null, "skip"))
+        assertTrue(errorFor(rows.take(1), skipped).contains("续传缓存无效"))
+        for ((error, reason) in listOf(
+            CiweimaoDecryptException("章节 CDN 读取失败") to "CDN",
+            CiweimaoException("private detail") to "章号",
+            CiweimaoHttpException("private detail", "timeout") to "超时",
+            CiweimaoApiException("200000", "private detail") to "拒绝",
+        )) {
+            val batch = ChapterBatchDownloader().downloadWithFetcher(rows, onDone = {}) { _, _ -> throw error }
+            val message = errorFor(rows, batch)
+            assertTrue(message, message.contains("10 章读取失败") && message.contains(reason))
+            assertFalse(message, message.contains("private") || message.contains("权限"))
+            assertTrue(txt.readText().contains("一个完整的章节"))
+            assertArrayEquals(original, epub.readBytes())
+        }
+        val mixed = listOf(rows[0], rows[1].copy(pending = true), rows[2].copy(access = ChapterAccess.LOCKED))
+        val batch = ChapterBatchDownloader().downloadWithFetcher(mixed, onDone = {}) { _, _ -> null }
+        val message = errorFor(mixed, batch)
+        for (reason in listOf("1 章读取失败", "1 章无阅读权限", "1 章未通过审核")) {
+            assertTrue(message, message.contains(reason))
+        }
+    }
+
+    @Test fun escapedLiteralTagsRemainReadableInTxtChaptersAndEpubOnResume() {
+        val body = normalizeChapterText("<p>例子 &lt;br&gt; &amp; &#60;b&#62;</p><br>换行 &amp;lt;")
+        writeChapterCache(cache, "1", "Heading", body)
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        val skipped = mapOf("1" to ChapterFetchResult(row, null, null, "skip"))
+        downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", listOf(row), skipped,
+            cache, paths.imageCache.resolve("Sample"), 1, null)
+        val part = paths.chapterOutput.resolve("Sample").listFiles()!!.single()
+        for (file in listOf(txt, part)) {
+            assertTrue(file.readText().contains("例子 <br> & <b>"))
+            assertTrue(file.readText().contains("换行 &lt;"))
+        }
+        java.util.zip.ZipFile(epub).use { zip ->
+            val chapter = zip.getEntry("OEBPS/chapters/chapter_1_b10_c1.xhtml")
+            val xml = zip.getInputStream(chapter).bufferedReader().use { it.readText() }
+            assertTrue(xml, xml.contains("例子 &lt;br&gt; &amp; &lt;b&gt;"))
+            assertTrue(xml, xml.contains("换行 &amp;lt;"))
+        }
+    }
+}

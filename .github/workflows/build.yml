@@ -6,6 +6,7 @@ on:
     paths:
       - "android/**"
       - "web/**"
+      - "tests/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
@@ -46,13 +47,20 @@ jobs:
           print('web/index.html OK')
           PY
 
+      - name: Run offline regression tests
+        run: |
+          set -euo pipefail
+          node --test tests/*.cjs
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
+          cd android
+          gradle :app:testDebugUnitTest --stacktrace
+
       - name: Build Debug APK
         run: |
           cd android
           gradle assembleDebug --stacktrace
 
       - name: Check 16 KB page-size compatibility
-        continue-on-error: true
         run: |
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
           STATUS=0
@@ -63,7 +71,7 @@ jobs:
           else
             "$ZIPALIGN" -c -P 16 -v 4 "$APK" || STATUS=1
           fi
-          python3 android/check_16kb_alignment.py "$APK" || STATUS=1
+          python3 android/check_16kb_alignment.py "$APK" universal || STATUS=1
           exit "$STATUS"
 
       - name: Upload APK Artifact

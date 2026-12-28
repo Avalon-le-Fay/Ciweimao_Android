@@ -124,6 +124,10 @@ test('cover viewer previews and saves the full image with the existing book name
   attrs.src = full + '&legacy=1';
   listeners.click(event);
   assert.equal(img.src, attrs.src);
+  // The next image can still be loading while currentSrc describes the old one.
+  img.currentSrc = full;
+  boxListeners.click({ target: { closest: selector => selector === '#cover-viewer-dl' ? {} : null } });
+  assert.deepEqual(saved[1], [attrs.src, '原有书名']);
 });
 
 test('search debounce is 150ms and no main-version cover prefetch queue is imported', () => {

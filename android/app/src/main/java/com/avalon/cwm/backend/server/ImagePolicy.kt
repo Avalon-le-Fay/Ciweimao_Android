@@ -136,7 +136,9 @@ internal fun readImageBytes(input: InputStream, contentLength: Long): ByteArray 
         if (count < 0) break
         if (count > 0) output.write(buffer, 0, count)
     }
-    return output.toByteArray().also { if (it.isEmpty()) throw IOException("Empty image") }
+    if (output.size() == 0) throw IOException("图片内容为空")
+    if (contentLength >= 0 && output.size().toLong() != contentLength) throw IOException("图片内容不完整，请重试")
+    return output.toByteArray()
 }
 
 internal class ImageLimitedOutputStream : ByteArrayOutputStream() {

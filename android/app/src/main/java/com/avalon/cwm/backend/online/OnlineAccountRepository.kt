@@ -1,16 +1,23 @@
 package com.avalon.cwm.backend.online
 
 import android.content.Context
+import com.avalon.cwm.backend.core.RuntimePublication
+import java.io.File
+import java.util.UUID
 import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.online.latest.LatestProtocol
 import com.avalon.cwm.backend.online.latest.OfficialNativeEnvironment
 import org.json.JSONObject
 
-class OnlineAccountRepository(
-    paths: RuntimePaths,
-    context: Context,
+class OnlineAccountRepository internal constructor(
+    private val accountFile: File,
+    private val applicationContext: Context?,
+    private val clock: () -> Long = System::nanoTime,
 ) {
+    constructor(paths: RuntimePaths, context: Context) :
+        this(paths.stateFile(".online_account.json"), context.applicationContext)
+
     data class DeviceContext(
         val mode: String,
         val profile: Map<String, String>,
@@ -25,15 +32,32 @@ class OnlineAccountRepository(
             }
     }
 
-    private val applicationContext = context.applicationContext
-    private val accountFile = paths.stateFile(".online_account.json")
-
-    @Volatile
+    // The attempt orders login requests. A failed new login supersedes earlier
+    // responses but leaves the currently committed account and queue untouched.
+    internal class Attempt(val started: Long, val revision: String)
+    private var latest: Attempt? = null
+    @Volatile private var stopped = false
+    @Volatile internal var revision: String = UUID.randomUUID().toString()
+        private set
     private var cachedClient: CiweimaoClient? = null
 
-    fun load(): JSONObject = JsonFiles.readObject(accountFile) ?: JSONObject()
+    @Synchronized fun load(): JSONObject = JsonFiles.readObject(accountFile) ?: JSONObject()
+    @Synchronized internal fun snapshot() = revision to load()
 
-    fun save(
+    @Synchronized internal fun beginLogin(expected: String): Attempt {
+        check(!stopped) { "服务已停止" }
+        requireCurrent(expected)
+        return Attempt(clock(), expected).also { latest = it }
+    }
+
+    internal fun isCurrent(expected: String) = !stopped && revision == expected
+
+    internal fun requireCurrent(expected: String) {
+        require(isCurrent(expected)) { "登录已变化，请刷新后重试" }
+    }
+
+    internal fun save(
+        attempt: Attempt,
         account: String,
         loginToken: String,
         appVersion: String,
@@ -42,7 +66,7 @@ class OnlineAccountRepository(
         shelfId: String = "",
         deviceToken: String = CIWEIMAO_DEVICE_TOKEN,
         transportBackend: String = defaultTransport(appVersion),
-    ) {
+    ): String {
         val version = appVersion.ifBlank { CIWEIMAO_APP_VERSION }
         val payload = JSONObject()
             .put("account", account)
@@ -56,25 +80,49 @@ class OnlineAccountRepository(
                 .put("device_token", deviceToken.trim().ifBlank { CIWEIMAO_DEVICE_TOKEN })
                 .put("transport_backend", transportBackend.trim().ifBlank { defaultTransport(version) })
         }
-        JsonFiles.write(accountFile, payload)
-        cachedClient = createClient(
+        val next = createClient(
             account = account,
             token = loginToken,
             accountPayload = payload,
         )
+        // Join the same commit lock as final publication and cache writes.
+        return synchronized(RuntimePublication) {
+            synchronized(this) {
+                require(isCurrent(attempt.revision) && latest === attempt) { "已发起其他登录或退出操作，原登录结果已失效" }
+                require(clock() - attempt.started < 85_000_000_000L) { "登录已超时，请刷新登录状态后重试" }
+                JsonFiles.write(accountFile, payload)
+                latest = null
+                cachedClient = next
+                revision = UUID.randomUUID().toString()
+                revision
+            }
+        }
     }
 
-    fun logout() {
+    internal fun logout(expected: String): String = synchronized(RuntimePublication) {
+        synchronized(this) {
+            requireCurrent(expected)
+            latest = null
+            check(!accountFile.exists() || accountFile.delete()) { "清除登录信息失败，请重试" }
+            cachedClient = null
+            revision = UUID.randomUUID().toString()
+            revision
+        }
+    }
+
+    @Synchronized internal fun stop() {
+        latest = null
+        stopped = true
         cachedClient = null
-        if (accountFile.exists()) accountFile.delete()
     }
 
-    fun client(): CiweimaoClient? {
+    @Synchronized internal fun client(expected: String): CiweimaoClient {
+        requireCurrent(expected)
         cachedClient?.let { return it }
         val account = load()
         val name = account.optString("account").trim()
         val token = account.optString("login_token").trim()
-        if (name.isEmpty() || token.isEmpty()) return null
+        require(name.isNotEmpty() && token.isNotEmpty()) { "未登录在线账号" }
         return createClient(name, token, account).also { cachedClient = it }
     }
 
@@ -157,11 +205,7 @@ class OnlineAccountRepository(
         transportBackend: String,
     ): CiweimaoClientConfig = CiweimaoClientConfig(
         appVersion = appVersion.ifBlank { CIWEIMAO_APP_VERSION },
-        // 认证请求走官方 native libcurl，实测 366 网关单次响应约 2 秒
-        // （DNS + TLS + 服务器处理）。移动网络下留足余量避免误报 curl=28。
-        // 前端 authApi 的 UI 超时（AUTH_UI_TIMEOUT_MS=25s）略大于此处，
-        // 保证后端能先返回真实结果，不会出现「前端已报超时、后端仍在等待」。
-        // 下载路径不受影响（仍为 25 秒）。
+        // 每个请求有独立超时，整次登录另有保存期限。
         timeoutSeconds = if (authRequest) 20 else 25,
         retries = if (authRequest) 1 else 3,
         deviceProfile = profile,

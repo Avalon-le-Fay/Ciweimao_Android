@@ -19,9 +19,11 @@ const val CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE = "official_native"
 val CIWEIMAO_AUTH_CODES = setOf("200100", "300001", "301001", "320001")
 val CIWEIMAO_UNREVIEWED_MARKERS = listOf(
     "该章节未审核通过",
+    "该章节审核未通过",
     "本章节内容未审核通过",
     "章节未审核",
     "内容未审核通过",
+    "审核未通过",
     "审核不通过",
 )
 
@@ -34,7 +36,30 @@ fun isUnreviewedChapterMeta(title: Any?, isValid: Any?): Boolean {
     if (isValid?.toString()?.trim() == "0") return true
     val text = title?.toString()?.trim().orEmpty()
     if (text.isEmpty()) return false
-    return text.length <= 40 && CIWEIMAO_UNREVIEWED_MARKERS.any(text::contains)
+    return isReviewNotice(text)
+}
+
+private val noticePrefix = Regex("""^(?:第?[〇零一二三四五六七八九十百千两0-9]{1,12}[章节回.、:：]?)?[\[【（(]*""")
+
+private val noticeSeparators = Regex("""[。.!！,，、；;】\])）]+""")
+
+internal fun isReviewNotice(value: String): Boolean {
+    if (value.length > 512) return false
+    // Remove the optional leading number once. A separate line of digits after
+    // a notice may itself be the story and cannot be discarded as a prefix.
+    val text = value.filterNot(Char::isWhitespace).replaceFirst(noticePrefix, "")
+    var found = false
+    for (part in text.split(noticeSeparators)) {
+        if (part.isEmpty() || (found && part == "请稍后再试")) continue
+        var rest = part.replaceFirst(noticePrefix, "")
+        if (rest.isEmpty()) return false
+        while (rest.isNotEmpty()) {
+            val marker = CIWEIMAO_UNREVIEWED_MARKERS.firstOrNull { rest.startsWith(it) } ?: return false
+            rest = rest.drop(marker.length)
+            found = true
+        }
+    }
+    return found
 }
 
 open class CiweimaoException(
@@ -60,7 +85,11 @@ open class CiweimaoApiException(
     val code: String,
     val tip: String,
     val apiPath: String? = null,
-) : CiweimaoException("[$code] $tip" + apiPath?.let { " @$it" }.orEmpty())
+) : CiweimaoException("[$code] $tip" + apiPath?.let { " @$it" }.orEmpty()) {
+    // A missing or malformed business code does not confirm a rejection.
+    internal val explicitRejection: Boolean
+        get() = code != CIWEIMAO_OK_CODE && code.length == 6 && code.all { it in '0'..'9' }
+}
 
 class CiweimaoAuthException(
     code: String,
@@ -77,9 +106,7 @@ class NeedCodeException(
 /**
  * Versioned protocol configuration.
  *
- * The old 2.9.320 compatibility path remains the default. Exact 2.9.365 uses
- * the captured signed form protocol and the native transport by default. The
- * native Context is kept application-scoped and is never serialized.
+ * Only the bundled protocol version is supported by this release.
  */
 data class CiweimaoClientConfig(
     val appVersion: String = CIWEIMAO_APP_VERSION,
@@ -103,6 +130,8 @@ data class CiweimaoClientConfig(
         CIWEIMAO_TRANSPORT_OKHTTP
     },
     val nativeContext: Context? = null,
+    // Local session binding only. Never sent as an API parameter.
+    internal val loginRevision: String = "",
 ) {
     val isLatest: Boolean
         get() = LatestProtocol.isLatestVersion(appVersion)
@@ -112,7 +141,7 @@ data class CiweimaoClientConfig(
             transportBackend == CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE) {
             "未知在线传输后端: $transportBackend"
         }
-        require(!isLatest || LatestProtocol.isLatestVersion(appVersion)) {
+        require(appVersion == CIWEIMAO_LATEST_VERSION) {
             "仅支持 2.9.366 签名协议"
         }
         require(transportBackend != CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE || isLatest) {

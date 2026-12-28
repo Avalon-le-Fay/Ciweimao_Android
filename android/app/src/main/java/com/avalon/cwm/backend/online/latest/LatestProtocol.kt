@@ -47,7 +47,7 @@ object LatestProtocol {
             if (key != "rand_str" && key != "p") logical[key] = wireValue(value)
         }
         logical.putIfAbsent("app_version", VERSION)
-        require(logical.containsKey("account")) { "2.9.365 签名请求缺少 account" }
+        require(logical.containsKey("account")) { "签名请求缺少 account" }
 
         val encoded = TreeMap<String, String>()
         logical.forEach { (key, value) -> encoded[key] = formEncode(value) }

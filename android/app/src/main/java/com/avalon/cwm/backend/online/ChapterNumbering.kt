@@ -1,5 +1,7 @@
 package com.avalon.cwm.backend.online
 
+import com.avalon.cwm.backend.core.FileTools
+
 /**
  * 章节编号与“未审核”占位章在成品里的呈现规则。
  *
@@ -22,7 +24,7 @@ internal fun titleChapterNumber(title: String): Int? {
     Regex("^(\\d{1,5})\\s*[.、,，:：]").find(text)?.let { match ->
         return match.groupValues[1].toIntOrNull()
     }
-    val chinese = Regex("^第([零一二三四五六七八九十百千两0-9]{1,12})[章节回]").find(text)
+    val chinese = Regex("^第([〇零一二三四五六七八九十百千两0-9]{1,12})[章节回]").find(text)
         ?: return null
     val raw = chinese.groupValues[1]
     raw.toIntOrNull()?.let { return it }
@@ -32,9 +34,13 @@ internal fun titleChapterNumber(title: String): Int? {
 /** 一百三十八 -> 138. Returns null when the text is not a plain number. */
 internal fun chineseNumber(raw: String): Int? {
     val digits = mapOf(
-        '零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
+        '〇' to 0, '零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
         '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9,
     )
+    if (raw.none { it in "十百千" }) {
+        if (raw.any { it !in digits }) return null
+        return raw.map { digits.getValue(it) }.joinToString("").toIntOrNull()
+    }
     var total = 0
     var pending = 0
     for (ch in raw) {
@@ -127,3 +133,31 @@ internal fun pendingChapterHeading(chapter: OrderedOnlineChapter): String {
  * “读到的内容出现在成品里”，而不是整章消失。
  */
 internal fun pendingChapterNotice(): String = "　　本章节内容未审核通过"
+
+// A printed range is unique only when both endpoints identify their chapters.
+// A preface or a second volume restarting at chapter one can reuse the same span.
+internal fun excerptSuffix(
+    selected: List<OrderedOnlineChapter>,
+    catalogue: List<OrderedOnlineChapter> = selected,
+    byIndex: Boolean = false,
+): String {
+    if (selected.isEmpty()) return ""
+    val start = selected.first().sequence
+    val end = selected.last().sequence
+    if (end - start + 1 == selected.size) {
+        val numbers = chapterDisplayNumbers(selected)
+        val all = chapterDisplayNumbers(catalogue)
+        if (byIndex || numbers.all { it == null }) {
+            // A positional fallback can also collide with another printed range.
+            if (all.none { it == start } || all.none { it == end }) return ""
+            if (numbers.first() == start && numbers.last() == end) return ""
+        } else {
+            val first = numbers.first()
+            val last = numbers.last()
+            if (first != null && last != null && numbers.all { it == null || it in first..last } &&
+                all.count { it == first } == 1 && all.count { it == last } == 1
+            ) return ""
+        }
+    }
+    return "-" + FileTools.sha256(selected.joinToString(",") { it.chapterId }).take(10)
+}

@@ -27,31 +27,16 @@ class RootCacheImporter {
         fun onFailure(message: String)
     }
 
-    interface DeleteCallback {
-        fun onSuccess()
-        fun onFailure(message: String)
-    }
-
-    private data class SessionRecord(
-        val directory: File,
-        val databaseInput: String,
-        val booksInput: String,
-        val keysInput: String,
-    )
-
     companion object {
         private const val MAX_OUTPUT_CHARS = 12_000
         private const val ROOT_TIMEOUT_MS = 60L * 60L * 1000L
-
     }
 
     private val worker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "cwm-root-cache-import")
     }
     private val busy = AtomicBoolean(false)
-    private val sessions = ConcurrentHashMap<String, SessionRecord>()
-
-    fun isBusy(): Boolean = busy.get()
+    private val sessions = ConcurrentHashMap<String, File>()
 
     fun start(
         context: Context,
@@ -106,24 +91,24 @@ class RootCacheImporter {
                     error("Root 复制未返回完成标记")
                 }
 
-                sessions[token] = SessionRecord(
-                    directory = stageDir,
-                    databaseInput = databasePath,
-                    booksInput = booksPath,
-                    keysInput = keysPath,
-                )
+                sessions[token] = stageDir
                 val session = Session(
                     token = token,
                     databasePath = File(stageDir, "database").absolutePath,
                     booksPath = stagedBooks.absolutePath,
                     keysPath = stagedKeys.absolutePath,
                 )
-                stageDir = null // 成功后由网页完成 Kotlin 后端导入，再显式清理。
+                stageDir = null // The HTTP handler owns cleanup after receiving the token.
                 busyReleased = true
                 busy.set(false)
-                callback.onSuccess(session)
+                try {
+                    callback.onSuccess(session)
+                } catch (error: Throwable) {
+                    cleanup(token)
+                    throw error
+                }
             } catch (t: Throwable) {
-                stageDir?.deleteRecursively()
+                stageDir?.let(::removeImportStage)
                 callback.onFailure(rootErrorMessage(t))
             } finally {
                 if (!busyReleased) busy.set(false)
@@ -131,62 +116,11 @@ class RootCacheImporter {
         }
     }
 
-    fun commitDelete(
-        token: String,
-        bookIds: List<String>,
-        keyNames: List<String>,
-        callback: DeleteCallback,
-    ) {
-        if (!token.matches(Regex("[0-9a-fA-F-]{36}"))) {
-            callback.onFailure("Root 暂存令牌无效")
-            return
-        }
-        val record = sessions[token]
-        if (record == null) {
-            callback.onFailure("Root 暂存数据不存在或已清理")
-            return
-        }
-        if (!busy.compareAndSet(false, true)) {
-            callback.onFailure("已有 Root 缓存任务正在运行")
-            return
-        }
-        worker.execute {
-            try {
-                val ids = bookIds.distinct()
-                require(ids.isNotEmpty() && ids.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
-                    "书籍 ID 无效"
-                }
-                val keys = keyNames.distinct()
-                require(keys.all { it.matches(Regex("[A-Za-z0-9_+=.-]+")) }) {
-                    "密钥文件名无效"
-                }
-                val output = runSu(
-                    buildDeleteScript(
-                        databasePath = record.databaseInput,
-                        booksPath = record.booksInput,
-                        keysPath = record.keysInput,
-                        stagedDatabase = File(record.directory, "database/novelCiwei").absolutePath,
-                        bookIds = ids,
-                        keyNames = keys,
-                    ),
-                )
-                check(output.contains("CWM_ROOT_DELETE_OK")) { "Root 删除未返回完成标记" }
-                sessions.remove(token)
-                record.directory.deleteRecursively()
-                callback.onSuccess()
-            } catch (error: Throwable) {
-                callback.onFailure(rootErrorMessage(error))
-            } finally {
-                busy.set(false)
-            }
-        }
-    }
-
     /** 只能删除由本对象创建并登记过的随机会话目录。 */
     fun cleanup(token: String) {
         if (!token.matches(Regex("[0-9a-fA-F-]{36}"))) return
-        val record = sessions.remove(token) ?: return
-        worker.execute { record.directory.deleteRecursively() }
+        val directory = sessions.remove(token) ?: return
+        worker.execute { removeImportStage(directory) }
     }
 
     private fun validateRootPath(input: String, label: String): String {
@@ -252,10 +186,11 @@ class RootCacheImporter {
             exit 23
         fi
 
-        rm -rf "${'$'}STAGE"
+        mkdir "${'$'}STAGE"
+        trap 'rm -rf "${'$'}STAGE"' EXIT
         mkdir -p "${'$'}STAGE/database" "${'$'}STAGE/booksnew" "${'$'}STAGE/Y2hlcy8"
         cp -f "${'$'}DB_SOURCE" "${'$'}STAGE/database/novelCiwei"
-        for suffix in -wal -shm -journal; do
+        for suffix in -wal -journal; do
             if [ -f "${'$'}{DB_SOURCE}${'$'}{suffix}" ]; then
                 cp -f "${'$'}{DB_SOURCE}${'$'}{suffix}" "${'$'}STAGE/database/novelCiwei${'$'}{suffix}"
             fi
@@ -268,52 +203,10 @@ class RootCacheImporter {
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -RF "${'$'}STAGE" >/dev/null 2>&1 || true
         fi
+        $ROOT_DATABASE_CHECK
+        trap - EXIT
         echo CWM_ROOT_COPY_OK
     """.trimIndent()
-
-    private fun buildDeleteScript(
-        databasePath: String,
-        booksPath: String,
-        keysPath: String,
-        stagedDatabase: String,
-        bookIds: List<String>,
-        keyNames: List<String>,
-    ): String {
-        val deleteBooks = bookIds.joinToString("\n") { id ->
-            "rm -rf \"${'$'}{BOOKS_SOURCE}/$id\""
-        }
-        val deleteKeys = keyNames.joinToString("\n") { name ->
-            "rm -f \"${'$'}{KEYS_SOURCE}/$name\""
-        }
-        return """
-            set -eu
-            DB_INPUT=${shellQuote(databasePath)}
-            BOOKS_INPUT=${shellQuote(booksPath)}
-            KEYS_INPUT=${shellQuote(keysPath)}
-            STAGED_DB=${shellQuote(stagedDatabase)}
-
-            if [ -f "${'$'}DB_INPUT" ]; then DB_SOURCE="${'$'}DB_INPUT"
-            elif [ -f "${'$'}{DB_INPUT}/novelCiwei" ]; then DB_SOURCE="${'$'}{DB_INPUT}/novelCiwei"
-            elif [ -f "${'$'}{DB_INPUT}/novelCiwei.db" ]; then DB_SOURCE="${'$'}{DB_INPUT}/novelCiwei.db"
-            else echo "找不到数据库文件" >&2; exit 31; fi
-
-            if [ -d "${'$'}{BOOKS_INPUT}/booksnew" ]; then BOOKS_SOURCE="${'$'}{BOOKS_INPUT}/booksnew"
-            elif [ -d "${'$'}BOOKS_INPUT" ] && [ "${'$'}(basename "${'$'}BOOKS_INPUT")" = "booksnew" ]; then BOOKS_SOURCE="${'$'}BOOKS_INPUT"
-            else echo "找不到 booksnew" >&2; exit 32; fi
-
-            if [ -d "${'$'}{KEYS_INPUT}/Y2hlcy8" ]; then KEYS_SOURCE="${'$'}{KEYS_INPUT}/Y2hlcy8"
-            elif [ -d "${'$'}{KEYS_INPUT}/Y2hlcy" ]; then KEYS_SOURCE="${'$'}{KEYS_INPUT}/Y2hlcy"
-            elif [ -d "${'$'}KEYS_INPUT" ] && { [ "${'$'}(basename "${'$'}KEYS_INPUT")" = "Y2hlcy8" ] || [ "${'$'}(basename "${'$'}KEYS_INPUT")" = "Y2hlcy" ]; }; then KEYS_SOURCE="${'$'}KEYS_INPUT"
-            else echo "找不到密钥目录" >&2; exit 33; fi
-
-            [ -f "${'$'}STAGED_DB" ] || { echo "修改后的暂存数据库不存在" >&2; exit 34; }
-            cat "${'$'}STAGED_DB" > "${'$'}DB_SOURCE"
-            rm -f "${'$'}{DB_SOURCE}-wal" "${'$'}{DB_SOURCE}-shm" "${'$'}{DB_SOURCE}-journal"
-            $deleteBooks
-            $deleteKeys
-            echo CWM_ROOT_DELETE_OK
-        """.trimIndent()
-    }
 
     private fun shellQuote(value: String): String =
         "'" + value.replace("'", "'\"'\"'") + "'"
@@ -448,3 +341,19 @@ class RootCacheImporter {
         return message.ifBlank { "Root 导入失败：${error.javaClass.simpleName}" }.take(2_500)
     }
 }
+
+// Check the complete SQLite snapshot after the potentially long copy of the books.
+// SQLite rebuilds the shared memory index from the database and WAL.
+internal val ROOT_DATABASE_CHECK = """
+    for suffix in "" -wal -journal; do
+        original="${'$'}DB_SOURCE${'$'}suffix"
+        copied="${'$'}STAGE/database/novelCiwei${'$'}suffix"
+        if [ -n "${'$'}suffix" ] && [ ! -e "${'$'}original" ] && [ ! -e "${'$'}copied" ]; then
+            continue
+        fi
+        if [ ! -f "${'$'}original" ] || [ ! -f "${'$'}copied" ] || ! cmp "${'$'}original" "${'$'}copied" >/dev/null; then
+            echo "复制期间数据库或日志已变化，或无法校验。请关闭刺猬猫后重试" >&2
+            exit 24
+        fi
+    done
+""".trimIndent()

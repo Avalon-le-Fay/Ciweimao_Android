@@ -14,7 +14,7 @@ object CiweimaoCrypto {
     /** Equivalent to src/decrypt.py: AES-CBC plus strict PKCS#7 validation. */
     fun decryptChapter(ciphertextBase64: String, seed: String): String {
         val decrypted = decryptRaw(ciphertextBase64, seed)
-        return strictPkcs7Unpad(decrypted).toString(StandardCharsets.UTF_8)
+        return strictPkcs7Unpad(decrypted).decodeToString(throwOnInvalidSequence = true)
     }
 
     /**

@@ -15,6 +15,25 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/** Scoped to one client. Keep diagnostic details local and avoid publishing exception text. */
+internal class TransportUsage {
+    @Volatile var backend: String? = null
+        private set
+
+    fun <T> dispatch(preferNative: Boolean, native: () -> T, okHttp: () -> T): T {
+        if (preferNative) {
+            backend = CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE
+            try {
+                return native()
+            } catch (_: OfficialNativeUnavailableException) {
+                // Only an unavailable implementation permits switching transports.
+            }
+        }
+        backend = CIWEIMAO_TRANSPORT_OKHTTP
+        return okHttp()
+    }
+}
+
 private data class RawHttpResponse(
     val statusCode: Int,
     val body: String,
@@ -23,12 +42,12 @@ private data class RawHttpResponse(
 /**
  * Version-aware Ciweimao transport.
  *
- * 2.9.320 remains the old compatibility path. Exact 2.9.365 uses the captured
- * signed raw form protocol over the native libcurl/OpenSSL bridge by default.
+ * Version 2.9.366 uses the native libcurl/OpenSSL bridge by default.
  * Android's OkHttp stack remains an explicit compatibility option. The request body
  * is assembled before transport selection, so both adapters receive the same bytes.
  */
 class CiweimaoTransport(private val config: CiweimaoClientConfig) {
+    internal val usage = TransportUsage()
     private val client = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectTimeout(config.timeoutSeconds, TimeUnit.SECONDS)
@@ -140,10 +159,10 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
         method: String,
     ): RawHttpResponse {
         require(method.equals("POST", ignoreCase = true)) {
-            "2.9.365 已验证业务请求必须使用 POST: $path"
+            "2.9.366 已验证业务请求必须使用 POST: $path"
         }
         require(LatestProtocol.isAllowedApiPath(path)) {
-            "2.9.365 API 路径未在核心白名单中: $path"
+            "2.9.366 API 路径未在核心白名单中: $path"
         }
 
         // A missing account used to be silently replaced with the native placeholder
@@ -154,7 +173,7 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
         val account = parameters["account"]?.toString()?.trim().orEmpty()
         if (account.isEmpty()) {
             require(path.trimStart('/') == "signup/auto_reg_v2") {
-                "2.9.365 请求缺少 account，已拒绝以避免使用占位账号: $path"
+                "2.9.366 请求缺少 account，已拒绝以避免使用占位账号: $path"
             }
         }
 
@@ -167,10 +186,11 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
         }
         val body = LatestProtocol.buildSignedBody(signedParameters)
 
-        return if (config.transportBackend == CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE) {
-            val context = config.nativeContext
-                ?: throw IOException("2.9.365 official_native 缺少 Android Context")
-            try {
+        return usage.dispatch(
+            preferNative = config.transportBackend == CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE,
+            native = {
+                val context = config.nativeContext
+                    ?: throw IOException("2.9.366 official_native 缺少 Android Context")
                 val response = OfficialNativeTransport.post(
                     context = context,
                     userType = LatestProtocol.userType(config.readerId),
@@ -180,29 +200,16 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
                     timeoutSeconds = config.timeoutSeconds,
                 )
                 RawHttpResponse(response.statusCode, response.ciphertext)
-            } catch (error: OfficialNativeUnavailableException) {
-                // Environments that cannot execute the official ARM closure
-                // (PC emulators, missing/damaged libraries) must not lose the
-                // request: the signed body is transport-independent, so OkHttp
-                // sends the identical bytes. A hard native crash cannot be
-                // caught here — that is why the environment is refused before
-                // any System.loadLibrary call (see OfficialNativeEnvironment).
-                requestLatestOkHttp(path, body)
-            }
-        } else {
-            requestLatestOkHttp(path, body)
-        }
+            },
+            okHttp = { requestLatestOkHttp(path, body) },
+        )
     }
 
     /** Android network stack; signed request bytes remain unchanged. */
     private fun requestLatestOkHttp(path: String, body: ByteArray): RawHttpResponse {
         val request = buildLatestOkHttpRequest(path, body)
         client.newCall(request).execute().use { response ->
-            val payload = response.body?.bytes() ?: ByteArray(0)
-            if (payload.size > MAX_API_RESPONSE_BYTES) {
-                throw IOException("API 响应超过本地保护上限")
-            }
-            return RawHttpResponse(response.code, payload.toString(Charsets.US_ASCII))
+            return RawHttpResponse(response.code, readApiResponse(response.body, MAX_API_RESPONSE_BYTES))
         }
     }
 
@@ -246,11 +253,7 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
             ).get()
         }
         client.newCall(builder.build()).execute().use { response ->
-            val payload = response.body?.bytes() ?: ByteArray(0)
-            if (payload.size > MAX_API_RESPONSE_BYTES) {
-                throw IOException("API 响应超过本地保护上限")
-            }
-            return RawHttpResponse(response.code, payload.toString(Charsets.US_ASCII))
+            return RawHttpResponse(response.code, readApiResponse(response.body, MAX_API_RESPONSE_BYTES))
         }
     }
 
@@ -284,4 +287,13 @@ class CiweimaoTransport(private val config: CiweimaoClientConfig) {
         // Local fail-closed guard; it never truncates a valid response.
         private const val MAX_API_RESPONSE_BYTES = 128 * 1024 * 1024
     }
+}
+
+// Check the decoded stream too, including compressed or chunked responses.
+internal fun readApiResponse(body: okhttp3.ResponseBody?, limit: Int): String {
+    val source = body?.source() ?: return ""
+    if (body.contentLength() > limit || source.request(limit + 1L)) {
+        throw IOException("API 响应超过本地保护上限")
+    }
+    return source.readString(Charsets.US_ASCII)
 }

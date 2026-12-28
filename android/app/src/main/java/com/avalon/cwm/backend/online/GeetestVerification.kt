@@ -93,7 +93,7 @@ internal class GeetestSessions(
     fun clear() = synchronized(pending) { pending.clear() }
 
     private fun binding(name: String, config: CiweimaoClientConfig): String {
-        val parts = listOf(name, config.appVersion, config.deviceToken, config.transportBackend) +
+        val parts = listOf(name, config.loginRevision, config.appVersion, config.deviceToken, config.transportBackend) +
             config.deviceProfile.toSortedMap().flatMap { listOf(it.key, it.value) }
         val text = parts.joinToString("") { it.length.toString() + ":" + it }
         return MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))

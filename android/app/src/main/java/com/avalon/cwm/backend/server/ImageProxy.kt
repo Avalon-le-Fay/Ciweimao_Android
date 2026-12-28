@@ -56,7 +56,7 @@ internal class ImageProxy(cacheDirectory: File) {
         return HttpSupport.bytes(
             image.bytes,
             image.mimeType,
-            cacheControl = "public, max-age=31536000, immutable",
+            cacheControl = "private, max-age=86400",
         )
     }
 
@@ -74,10 +74,10 @@ internal class ImageProxy(cacheDirectory: File) {
                     val location = response.header("Location") ?: throw IOException("Missing redirect location")
                     url = ImageRequestPolicy.redirect(url, location)
                 } else {
-                    if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                    if (response.code != 200) throw IOException("HTTP ${response.code}")
                     val body = response.body ?: throw IOException("Empty response")
                     val bytes = body.byteStream().use { readImageBytes(it, body.contentLength()) }
-                    val mime = runCatching { FileTools.detectImage(bytes).mime }.getOrDefault("image/jpeg")
+                    val mime = FileTools.detectImage(bytes).mime
                     return ImageData(mime, bytes)
                 }
             }

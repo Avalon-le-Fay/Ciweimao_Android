@@ -8,18 +8,19 @@ import com.avalon.cwm.backend.online.CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE
 import com.avalon.cwm.backend.online.CIWEIMAO_TRANSPORT_OKHTTP
 import com.avalon.cwm.backend.online.AccountLoginSessions
 import com.avalon.cwm.backend.online.PhoneSmsSessions
+import com.avalon.cwm.backend.online.PasswordChange
 import com.avalon.cwm.backend.online.CiweimaoAuth
 import com.avalon.cwm.backend.online.CiweimaoClient
 import com.avalon.cwm.backend.online.getToc
 import com.avalon.cwm.backend.online.CiweimaoClientConfig
-import com.avalon.cwm.backend.online.CiweimaoHttpException
+import com.avalon.cwm.backend.online.CiweimaoAuthException
 import com.avalon.cwm.backend.online.NeedHumanVerificationException
 import com.avalon.cwm.backend.online.GeetestRegistration
 import com.avalon.cwm.backend.online.GeetestSessions
 import com.avalon.cwm.backend.online.NeedCodeException
 import com.avalon.cwm.backend.online.OnlineAccountRepository
 import com.avalon.cwm.backend.online.OnlineDownloadRequest
-import com.avalon.cwm.backend.online.isUnreviewedChapterMeta
+import com.avalon.cwm.backend.online.applyChapterPermissions
 import com.avalon.cwm.backend.online.latest.OfficialNativeEnvironment
 import com.avalon.cwm.backend.online.stableOnlineError
 import fi.iki.elonen.NanoHTTPD
@@ -29,7 +30,7 @@ internal class OnlineRoutes(
     private val runtime: BackendRuntime,
 ) : RouteModule {
     private val geetestSessions = GeetestSessions(GeetestRegistration::load)
-    private val phoneSmsSessions = PhoneSmsSessions()
+    private val phoneSmsSessions = PhoneSmsSessions(requireCurrent = runtime.accounts::requireCurrent)
     private val phoneGeetestSessions = GeetestSessions(register = { binding, config ->
         GeetestRegistration.load(binding.substringAfterLast('|'), config)
     })
@@ -47,9 +48,10 @@ internal class OnlineRoutes(
         "/api/online/code_login" -> codeLogin(session) // legacy password secondary-code route
         "/api/online/phone/areas" -> phoneAreas(session)
         "/api/online/phone/send_code" -> sendPhoneCode(session)
+        "/api/online/phone/send_status" -> sendPhoneCode(session, lookupOnly = true)
         "/api/online/phone/login" -> phoneCodeLogin(session)
         "/api/online/login" -> tokenLogin(session)
-        "/api/online/logout" -> logout()
+        "/api/online/logout" -> logout(session)
         "/api/online/shelf" -> shelf()
         "/api/online/chapter_selection" -> chapterSelection(session)
         "/api/online/download" -> download(session)
@@ -61,68 +63,83 @@ internal class OnlineRoutes(
     }
 
     private fun status(): NanoHTTPD.Response {
-        val account = runtime.accounts.load()
+        val (revision, account) = runtime.accounts.snapshot()
         val name = account.optString("account")
         val token = account.optString("login_token")
         val appVersion = account.optString("app_version").ifBlank { CIWEIMAO_APP_VERSION }
         val device = runtime.accounts.accountDeviceContext(account)
         var loggedIn = name.isNotBlank() && token.isNotBlank()
         var info: Any = JSONObject.NULL
-        if (loggedIn) {
+        var statusClient: CiweimaoClient? = null
+        if (loggedIn && appVersion != CIWEIMAO_LATEST_VERSION) {
+            // Legacy settings must not strand the user on a retry-only screen.
+            loggedIn = false
+            info = JSONObject().put("error", "保存的协议版本已不受支持，请重新登录")
+        } else if (loggedIn) {
             try {
-                info = authClient(name, token, account, device.profile).checkLogin()
+                statusClient = authClient(name, token, account, device.profile)
+                info = statusClient.checkLogin()
+                require(info.optionalString("reader_id").isNotBlank()) { "登录状态响应不完整，请重试" }
             } catch (error: Throwable) {
                 loggedIn = false
                 info = JSONObject()
                     .put("error", stableOnlineError(error))
                     .put(
                         "temporary",
-                        error is CiweimaoHttpException &&
-                            error.kind in setOf("network", "timeout"),
+                        error !is CiweimaoAuthException,
                     )
             }
         }
         val requestedTransport = account.optString("transport_backend")
             .ifBlank { OnlineAccountRepository.defaultTransport(appVersion) }
-        // The official native closure cannot run on translation hosts (PC
-        // emulators); report the transport that will actually be used, plus a
-        // short reason when it was downgraded, so the account panel can show it.
+        // Report the actual status request, including failures during native initialization.
+        val actual = statusClient?.lastTransport
         val fallbackNote = if (
             requestedTransport == CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE &&
             appVersion == CIWEIMAO_LATEST_VERSION
         ) {
             OfficialNativeEnvironment.unavailableReason()
+                ?: "原生传输加载或初始化失败，已使用 OkHttp".takeIf { actual == CIWEIMAO_TRANSPORT_OKHTTP }
         } else {
             null
         }
+        runtime.accounts.requireCurrent(revision)
         return HttpSupport.json(
             JSONObject()
+                .put("login_revision", revision)
                 .put("logged_in", loggedIn)
                 .put("account", name)
                 .put("app_version", appVersion)
                 .put("device_mode", device.mode)
                 .put("device_label", device.label)
-                .put(
-                    "transport_backend",
-                    if (fallbackNote != null) CIWEIMAO_TRANSPORT_OKHTTP else requestedTransport,
-                )
+                .put("transport_preference", requestedTransport)
+                .put("transport_backend", actual ?: if (fallbackNote != null) CIWEIMAO_TRANSPORT_OKHTTP else requestedTransport)
                 .put("transport_note", fallbackNote.orEmpty())
                 .put("info", info),
         )
     }
 
-    private fun guest(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+    private fun loginPayload(session: NanoHTTPD.IHTTPSession): JSONObject {
+        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
         val payload = HttpSupport.requestJson(session)
+        runtime.accounts.requireCurrent(payload.optString("login_revision"))
+        return payload
+    }
+
+    private fun guest(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         val version = appVersion(payload)
         return authResponse {
             val device = runtime.accounts.normaliseDeviceContext(payload)
             val identity = CiweimaoAuth.guest(authConfig(payload, version, device))
-            activate(identity, version, device, payload)
+            activate(attempt, identity, version, device, payload)
         }
     }
 
     private fun passwordLogin(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         val loginName = payload.optString("login_name").trim()
         val password = payload.optString("password")
         val verifyCode = payload.optString("ver_code").trim()
@@ -141,7 +158,7 @@ internal class OnlineRoutes(
                 config = loginConfig,
                 proof = geetestSessions.consume(loginName, loginConfig, payload.optJSONObject("geetest")),
             )
-            val result = activate(identity, version, device, payload)
+            val result = activate(attempt, identity, version, device, payload)
             AccountLoginSessions.remove(loginName, loginConfig)
             HttpSupport.json(result)
         } catch (_: NeedHumanVerificationException) {
@@ -160,47 +177,32 @@ internal class OnlineRoutes(
     }
 
     private fun passwordResetSendCode(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = authResponse {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
         val loginName = payload.optString("login_name").trim()
         val device = runtime.accounts.normaliseDeviceContext(payload)
-        CiweimaoAuth.sendPasswordResetCode(loginName, authConfig(payload, appVersion(payload), device))
+        CiweimaoAuth.sendPasswordResetCode(
+            loginName, authConfig(payload, appVersion(payload), device), runtime.accounts::requireCurrent,
+        )
         JSONObject().put("ok", true)
     }
 
     private fun passwordResetModify(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = authResponse {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         val loginName = payload.optString("login_name").trim()
         val code = payload.optString("ver_code").trim()
         val password = payload.optString("new_password")
         require(password == payload.optString("confirm_password")) { "两次输入密码不一致" }
         val version = appVersion(payload)
         val device = runtime.accounts.normaliseDeviceContext(payload)
-        // The official flow treats a completed reset as a login: activate the
-        // identity returned by modify_passwd instead of asking for a new login.
-        val identity = CiweimaoAuth.modifyPassword(
+        val result = CiweimaoAuth.modifyPassword(
             loginName, code, password, authConfig(payload, version, device),
         )
-        // The password is already changed at this point and the verify code is
-        // consumed. If activation fails we must NOT report a plain failure: the
-        // user would retry with a dead code and believe nothing happened.
-        // authResponse's lambda must evaluate to a JSONObject, so this is an
-        // expression, not a `return` (a return here would target the outer
-        // NanoHTTPD.Response function and fail to compile).
-        try {
-            activate(identity, version, device, payload)
-                .put("message", "密码修改成功，已自动登录")
-        } catch (error: Throwable) {
-            JSONObject()
-                .put("ok", true)
-                .put("password_changed", true)
-                .put("auto_login", false)
-                .put("message", "密码修改成功，但自动登录失败，请用新密码登录")
-                .put("warning", stableOnlineError(error))
-        }
+        passwordChangeResponse(result) { identity -> activate(attempt, identity, version, device, payload) }
     }
 
     private fun sendCode(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
         val loginName = payload.optString("login_name").trim()
         if (loginName.isEmpty()) return HttpSupport.error("请填写手机号/邮箱")
         val version = appVersion(payload)
@@ -208,14 +210,14 @@ internal class OnlineRoutes(
             val device = runtime.accounts.normaliseDeviceContext(payload)
             val loginConfig = authConfig(payload, version, device)
             CiweimaoAuth.seedAccountLogin(loginName, loginConfig, runtime.accounts.load())
-            val config = loginConfig
-            CiweimaoAuth.sendCode(loginName = loginName, config = config)
+            CiweimaoAuth.sendCode(loginName, loginConfig, runtime.accounts::requireCurrent)
             JSONObject().put("ok", true)
         }
     }
 
     private fun codeLogin(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         val loginName = payload.optString("login_name").trim()
         val verifyCode = payload.optString("ver_code").trim()
         val password = payload.optString("password")
@@ -237,7 +239,7 @@ internal class OnlineRoutes(
                 config = loginConfig,
                 proof = geetestSessions.consume(loginName, loginConfig, payload.optJSONObject("geetest")),
             )
-            val result = activate(identity, version, device, payload)
+            val result = activate(attempt, identity, version, device, payload)
             AccountLoginSessions.remove(loginName, loginConfig)
             result
         }
@@ -248,7 +250,7 @@ internal class OnlineRoutes(
         val payload = HttpSupport.requestJson(session)
         val device = runtime.accounts.normaliseDeviceContext(payload)
         val config = authConfig(payload, appVersion(payload), device)
-        require(config.isLatest) { "区号列表需要365或366协议" }
+        require(config.isLatest) { "区号列表需要 2.9.366 协议" }
         val client = CiweimaoClient(com.avalon.cwm.backend.online.latest.LatestProtocol.DEFAULT_ACCOUNT, "", config)
         val response = client.call("setting/get_mobile_area", method = "POST")
         val data = response.optJSONObject("data") ?: response
@@ -259,17 +261,20 @@ internal class OnlineRoutes(
     private fun phoneBinding(action: String, id: String, phone: String): String =
         "sms|$action|$id|${CiweimaoAuth.normalizeLatestPhoneNumber(phone)}"
 
-    private fun sendPhoneCode(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = authResponse {
-        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
-        val payload = HttpSupport.requestJson(session)
+    private fun sendPhoneCode(session: NanoHTTPD.IHTTPSession, lookupOnly: Boolean = false): NanoHTTPD.Response = authResponse {
+        val payload = loginPayload(session)
         require(payload.optBoolean("consent", false)) { "请先确认手机号登录协议" }
         val phone = CiweimaoAuth.normalizeLatestPhoneNumber(payload.optString("phone_number"))
         val version = appVersion(payload)
         val device = runtime.accounts.normaliseDeviceContext(payload)
         val config = authConfig(payload, version, device)
         val id = payload.optString("sms_session_id")
+        val requestId = payload.optString("sms_request_id")
+        if (lookupOnly) return@authResponse phoneSmsSessions.sendStatus(phone, config, requestId)
         val proof = phoneGeetestSessions.consume(phoneBinding("send", id, phone), config, payload.optJSONObject("geetest"))
-        val result = phoneSmsSessions.sendCode(phone, config, id, proof)
+        val result = phoneSmsSessions.sendCode(
+            phone, config, id, proof, restart = payload.opt("restart_sms") == true, requestId = requestId,
+        )
         if (result.optBoolean("need_geetest")) {
             val pendingId = result.getString("sms_session_id")
             result.put("geetest", phoneGeetestSessions.begin(phoneBinding("send", pendingId, phone), config))
@@ -279,8 +284,8 @@ internal class OnlineRoutes(
     }
 
     private fun phoneCodeLogin(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = authResponse {
-        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         require(payload.optBoolean("consent", false)) { "请先确认手机号登录协议" }
         val phone = CiweimaoAuth.normalizeLatestPhoneNumber(payload.optString("phone_number"))
         val version = appVersion(payload)
@@ -291,7 +296,7 @@ internal class OnlineRoutes(
         try {
             val proof = phoneGeetestSessions.consume(phoneBinding("login", id, phone), config, payload.optJSONObject("geetest"))
             val identity = phoneSmsSessions.login(id, phone, payload.optString("ver_code").trim(), config, proof)
-            val result = activate(identity, version, device, payload)
+            val result = activate(attempt, identity, version, device, payload)
             phoneSmsSessions.complete(id) // only after vault activation succeeds
             result
         } catch (_: NeedHumanVerificationException) {
@@ -302,7 +307,8 @@ internal class OnlineRoutes(
     }
 
     private fun tokenLogin(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
-        val payload = HttpSupport.requestJson(session)
+        val payload = loginPayload(session)
+        val attempt = runtime.accounts.beginLogin(payload.getString("login_revision"))
         val account = payload.optString("account").trim()
         val token = payload.optString("login_token").trim()
         if (account.isEmpty() || token.isEmpty()) {
@@ -318,11 +324,12 @@ internal class OnlineRoutes(
                 .put("login_token", token)
                 .put("reader_id", payload.optString("reader_id"))
                 .put("shelf_id", payload.optString("shelf_id"))
-            activate(identity, version, device, payload, info)
+            activate(attempt, identity, version, device, payload, info)
         }
     }
 
     private fun activate(
+        attempt: OnlineAccountRepository.Attempt,
         identity: JSONObject,
         version: String,
         device: OnlineAccountRepository.DeviceContext,
@@ -331,10 +338,10 @@ internal class OnlineRoutes(
     ): JSONObject {
         val account = identity.requiredString("account")
         val token = identity.requiredString("login_token")
-        val readerId = identity.optionalString("reader_id")
-            .ifBlank { checkedInfo?.optionalString("reader_id").orEmpty() }
+        val readerId = checkedInfo?.optionalString("reader_id").orEmpty()
+            .ifBlank { identity.optionalString("reader_id") }
         if (version == CIWEIMAO_LATEST_VERSION && readerId.isBlank()) {
-            throw IllegalArgumentException("2.9.365 登录响应缺少 reader_id")
+            throw IllegalArgumentException("2.9.366 登录响应缺少 reader_id")
         }
         val transport = payload.optString("transport_backend")
             .ifBlank { OnlineAccountRepository.defaultTransport(version) }
@@ -353,6 +360,8 @@ internal class OnlineRoutes(
             ),
         )
         val info = checkedInfo ?: transient.checkLogin()
+        val verifiedReader = info.optionalString("reader_id")
+        require(verifiedReader.isNotBlank() && readerId == verifiedReader) { "账号信息与登录结果不一致，请重新登录" }
         var shelfId = identity.optionalString("shelf_id")
         if (version == CIWEIMAO_LATEST_VERSION && shelfId.isBlank()) {
             val shelves = transient.getShelfList()
@@ -367,19 +376,8 @@ internal class OnlineRoutes(
                 throw IllegalArgumentException("登录成功，但未能取得 shelf_id")
             }
         }
-        val saved = JSONObject()
-            .put("account", account)
-            .put("login_token", token)
-            .put("app_version", version)
-            .put("reader_id", readerId)
-            .put("shelf_id", shelfId)
-            .put("device_token", deviceToken)
-            .put("transport_backend", transport)
-            .put("device_mode", device.mode)
-            .put("device_profile", JSONObject(device.profile))
-            .put("reader_name", info.optString("reader_name"))
-            .put("avatar", info.optString("avatar"))
-        runtime.accounts.save(
+        val revision = runtime.accounts.save(
+            attempt = attempt,
             account = account,
             loginToken = token,
             appVersion = version,
@@ -389,34 +387,31 @@ internal class OnlineRoutes(
             deviceToken = deviceToken,
             transportBackend = transport,
         )
-        return JSONObject().put("ok", true).put("info", info)
+        runtime.onlineTasks.loginChanged()
+        return JSONObject().put("ok", true).put("login_revision", revision).put("info", info)
     }
 
-    private fun logout(): NanoHTTPD.Response {
+    private fun logout(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
+        val revision = runtime.accounts.logout(HttpSupport.requestJson(session).optString("login_revision"))
+        runtime.onlineTasks.loginChanged()
         geetestSessions.clear()
         phoneGeetestSessions.clear()
         phoneSmsSessions.clear()
         AccountLoginSessions.clear()
-        runtime.accounts.logout()
-        return HttpSupport.json(JSONObject().put("ok", true))
+        return HttpSupport.json(JSONObject().put("ok", true).put("login_revision", revision))
     }
 
     private fun chapterSelection(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = try {
         require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
         val payload = HttpSupport.requestJson(session)
-        val bookId = payload.optString("book_id").trim()
-        require(bookId.isNotEmpty()) { "书籍 ID 为空" }
-        val client = runtime.accounts.client()
-            ?: throw IllegalArgumentException("未登录在线账号")
+        val bookId = OnlineDownloadRequest.parseBookId(payload.optString("book_id"))
+        val revision = payload.optString("login_revision")
+        val client = runtime.accounts.client(revision)
         val wallet = client.checkLogin()
         val divisions = client.getToc(bookId)
-        val permissions = client.getChapterPermissionList(bookId)
-        val byId = linkedMapOf<String, JSONObject>()
-        for (index in 0 until permissions.length()) {
-            val item = permissions.optJSONObject(index) ?: continue
-            val id = item.opt("chapter_id")?.toString().orEmpty()
-            if (id.isNotEmpty()) byId[id] = item
-        }
+        applyChapterPermissions(divisions, client.getChapterPermissionList(bookId))
+        runtime.accounts.requireCurrent(revision)
         var total = 0
         var owned = 0
         var free = 0
@@ -427,33 +422,16 @@ internal class OnlineRoutes(
             val chapters = division.optJSONArray("chapters") ?: continue
             for (chapterIndex in 0 until chapters.length()) {
                 val chapter = chapters.optJSONObject(chapterIndex) ?: continue
-                val permission = byId[chapter.opt("chapter_id")?.toString().orEmpty()]
-                val access = permission?.opt("auth_access") ?: chapter.opt("auth_access")
-                val price = permission?.opt("unit_hlb") ?: chapter.opt("unit_hlb")
-                // The official buy page treats auth_access==1 as "readable", not
-                // "purchased": 已购 is a readable chapter that carries a price,
-                // 免费 is readable with no price. Marking every readable chapter
-                // as owned labelled free chapters 已购.
-                val readable = access?.toString() == "1"
-                val amount = price?.toString()?.toBigDecimalOrNull()
-                val purchased = readable && amount != null && amount.signum() > 0
-                val pending = isUnreviewedChapterMeta(chapter.opt("chapter_title"), chapter.opt("is_valid"))
-                chapter.put("auth_access", access ?: JSONObject.NULL)
-                chapter.put("unit_hlb", price ?: JSONObject.NULL)
-                val downloaded = (permission?.opt("is_download") ?: chapter.opt("is_download"))?.toString() == "1"
-                chapter.put("owned", purchased)
-                chapter.put("pending", pending)
-                chapter.put("is_download", downloaded)
-                chapter.put("downloadable", !downloaded && !pending)
-                if (pending) unreviewed++
-                else if (purchased) owned++
-                else if (readable) free++
+                val amount = chapter.optString("unit_hlb").toBigDecimalOrNull()
+                if (chapter.getBoolean("pending")) unreviewed++
+                else if (chapter.getBoolean("owned")) owned++
+                else if (chapter.getBoolean("readable")) free++
                 else if (amount != null && amount.signum() > 0) pendingCost = pendingCost.add(amount)
                 total++
             }
         }
         HttpSupport.json(JSONObject().put("ok", true).put("book_id", bookId)
-            .put("divisions", divisions).put("total", total).put("owned", owned)
+            .put("login_revision", revision).put("divisions", divisions).put("total", total).put("owned", owned)
             .put("free", free).put("unreviewed", unreviewed)
             .put("pending", total - owned - free - unreviewed)
             .put("pending_cost", pendingCost.toPlainString())
@@ -462,43 +440,31 @@ internal class OnlineRoutes(
         HttpSupport.error(stableOnlineError(error))
     }
 
-    private fun shelf(): NanoHTTPD.Response {
-        val client = runtime.accounts.client() ?: return HttpSupport.error("未登录")
-        return try {
-            HttpSupport.json(
-                JSONObject().put("ok", true).put("books", client.getAllShelfBooks()),
-            )
-        } catch (error: Throwable) {
-            HttpSupport.error(stableOnlineError(error))
-        }
+    private fun shelf(): NanoHTTPD.Response = authResponse {
+        val revision = runtime.accounts.revision
+        val warnings = org.json.JSONArray()
+        val books = runtime.accounts.client(revision).getAllShelfBooks { warnings.put(it) }
+        runtime.accounts.requireCurrent(revision)
+        JSONObject().put("ok", true).put("books", books).put("warnings", warnings)
+            .put("login_revision", revision)
     }
 
     private fun download(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
         val payload = HttpSupport.requestJson(session)
-        val bookId = payload.optString("book_id").trim()
-        if (bookId.isEmpty()) return HttpSupport.error("书籍 ID 为空")
-        // Older web clients may still send speed; the official downloader now
-        // has one fixed ten-slot behavior, so the compatibility field is ignored.
-        val selection = try {
-            ChapterSelection.parse(payload.opt("chapters"), payload.opt("chapter_ids"))
-        } catch (error: IllegalArgumentException) {
-            return HttpSupport.error(error.message ?: "章节范围格式错误")
-        }
-        if (runtime.accounts.client() == null) return HttpSupport.error("未登录在线账号")
-        return try {
-            HttpSupport.json(
-                runtime.onlineTasks.enqueue(
-                    OnlineDownloadRequest(
-                        bookId = bookId,
-                        displayName = payload.optString("name").trim(),
-                        resume = if (payload.has("resume")) payload.optBoolean("resume") else true,
-                        selection = selection,
-                    ),
-                ),
-            )
-        } catch (error: IllegalArgumentException) {
-            HttpSupport.error(error.message ?: "无法加入下载队列")
-        }
+        val revision = payload.optString("login_revision")
+        val request = OnlineDownloadRequest(
+            bookId = OnlineDownloadRequest.parseBookId(payload.optString("book_id")),
+            displayName = payload.optString("name").trim(),
+            resume = payload.optBoolean("resume", true),
+            selection = ChapterSelection.parse(payload.opt("chapters"), payload.opt("chapter_ids")),
+            requestId = OnlineDownloadRequest.parseRequestId(payload),
+            loginRevision = revision,
+        )
+        return HttpSupport.json(runtime.onlineTasks.enqueue(request) {
+            runtime.accounts.client(revision)
+            request.copy(loginActive = { runtime.accounts.isCurrent(revision) })
+        })
     }
 
     private fun submitDownloadVerification(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = try {
@@ -531,7 +497,7 @@ internal class OnlineRoutes(
             .ifBlank { com.avalon.cwm.backend.online.CIWEIMAO_DEVICE_TOKEN },
         transportBackend = payload.optString("transport_backend")
             .ifBlank { OnlineAccountRepository.defaultTransport(version) },
-    )
+    ).copy(loginRevision = payload.optString("login_revision"))
 
     private fun authClient(
         account: String,
@@ -582,4 +548,22 @@ internal class OnlineRoutes(
     } catch (error: Throwable) {
         HttpSupport.error(stableOnlineError(error))
     }
+}
+
+internal fun passwordChangeResponse(result: PasswordChange, activate: (JSONObject) -> JSONObject): JSONObject {
+    if (result !is PasswordChange.Changed) {
+        return JSONObject().put("ok", false).put("change_uncertain", true)
+            .put("error", "密码修改结果未确认，请先尝试用新密码登录，勿重复提交")
+    }
+    val identity = result.identity
+    if (identity != null) {
+        try {
+            return activate(identity).put("password_changed", true).put("auto_login", true)
+                .put("message", "密码修改成功，已自动登录")
+        } catch (_: Exception) {
+            // Authentication may fail after a confirmed change. The code is consumed.
+        }
+    }
+    return JSONObject().put("ok", true).put("password_changed", true).put("auto_login", false)
+        .put("message", "密码修改成功，但自动登录失败，请用新密码登录")
 }
