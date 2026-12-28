@@ -58,7 +58,7 @@ internal class OnlineRoutes(
         "/api/online/download/verify" -> submitDownloadVerification(session)
         "/api/online/progress" -> HttpSupport.json(runtime.onlineTasks.progressSnapshot())
         "/api/online/tasks" -> HttpSupport.json(runtime.onlineTasks.tasksSnapshot())
-        "/api/online/tasks/clear" -> clearTasks()
+        "/api/online/tasks/clear" -> clearTasks(session)
         else -> HttpSupport.error("接口不存在", NanoHTTPD.Response.Status.NOT_FOUND)
     }
 
@@ -398,7 +398,6 @@ internal class OnlineRoutes(
         geetestSessions.clear()
         phoneGeetestSessions.clear()
         phoneSmsSessions.clear()
-        AccountLoginSessions.clear()
         return HttpSupport.json(JSONObject().put("ok", true).put("login_revision", revision))
     }
 
@@ -476,8 +475,12 @@ internal class OnlineRoutes(
         HttpSupport.error(error.message ?: "下载验证已失效")
     }
 
-    private fun clearTasks(): NanoHTTPD.Response {
-        runtime.onlineTasks.clearFinished()
+    private fun clearTasks(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        require(session.method == NanoHTTPD.Method.POST) { "请使用 POST" }
+        val ids = requireNotNull(HttpSupport.requestJson(session).optJSONArray("task_ids")) {
+            "请刷新任务列表后重试"
+        }
+        runtime.onlineTasks.clearFinished((0 until ids.length()).mapTo(mutableSetOf()) { ids.getString(it) })
         return HttpSupport.json(JSONObject().put("ok", true))
     }
 

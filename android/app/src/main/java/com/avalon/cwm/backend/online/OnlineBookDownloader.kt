@@ -9,6 +9,7 @@ import com.avalon.cwm.backend.core.formatBodyParagraphs
 import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.export.EpubWriter
+import com.avalon.cwm.backend.export.EpubChapters
 import com.avalon.cwm.backend.export.chapterBodyContent
 import com.avalon.cwm.backend.net.WebContentClient
 import org.json.JSONObject
@@ -68,8 +69,10 @@ class OnlineBookDownloader(
         }
 
         val cachedIds = if (request.resume) {
-            selected.asSequence().filter { !it.pending && it.access != ChapterAccess.LOCKED }.map { it.chapterId }
-                .filter { readChapterCache(cacheDirectory, it) != null }.toSet()
+            val published = resumeIndex(outputSafeName)
+            selected.asSequence().filter { !it.pending && it.access != ChapterAccess.LOCKED }
+                .filter { reusableChapter(cacheDirectory, it, published) != null }
+                .map { it.chapterId }.toSet()
         } else {
             emptySet()
         }
@@ -264,12 +267,14 @@ class OnlineBookDownloader(
 
         var epubResult: EpubWriter.Result? = null
         val deferredCache = linkedMapOf<File, String>()
+        val cacheDigests = mutableMapOf<String, String>()
         BookPublication.write(
-            paths, outputSafeName, deferredCache = deferredCache, failures = { failed }, unavailable = { locked + pending },
+            paths, outputSafeName, deferredCache = deferredCache, cacheDigests = cacheDigests, online = true, failures = { failed }, unavailable = { locked + pending },
             epubResult = { epubResult },
             selectionIds = selectionIds,
             checkActive = checkActive,
         ) { completeTemporary, epub, chapterOutput, images ->
+            val published = if (resumed > 0) resumeIndex(outputSafeName) else null
             completeTemporary.bufferedWriter(Charsets.UTF_8).use { writer ->
                 // 卷名只在“真正写出本章”时落一行，避免某卷开头几章都未购买 /
                 // 未审核时留下一段只有卷名、没有正文的空壳。
@@ -282,7 +287,7 @@ class OnlineBookDownloader(
                 }
                 ordered.forEach { orderedChapter ->
                     checkActive()
-                    val loaded = loadChapter(orderedChapter, fetched, cacheDirectory)
+                    val loaded = loadChapter(orderedChapter, fetched, cacheDirectory, published)
                     if (loaded == null) {
                         when (fetched[orderedChapter.chapterId]?.status ?: "error") {
                             "locked" -> locked += 1
@@ -322,6 +327,8 @@ class OnlineBookDownloader(
                     }
 
                     val (title, content) = loaded
+                    cacheDigests[orderedChapter.chapterId] =
+                        FileTools.chapterDigest(cacheDirectory.name, orderedChapter.chapterId, title, content)
                     if (fetched[orderedChapter.chapterId]?.status == "ok" && chapterBodyContent(content).text.isEmpty()) {
                         val id = orderedChapter.chapterId
                         deferredCache[File(cacheDirectory, ".$id.sha256")] =
@@ -377,10 +384,15 @@ class OnlineBookDownloader(
         )
     }
 
+    private fun resumeIndex(stem: String) = synchronized(RuntimePublication) {
+        EpubChapters.local(paths.output, stem)
+    }
+
     private fun loadChapter(
         chapter: OrderedOnlineChapter,
         fetched: Map<String, ChapterFetchResult>,
         cacheDirectory: File,
+        published: EpubChapters?,
     ): Pair<String, String>? {
         val fresh = fetched[chapter.chapterId]
         if (fresh?.status == "ok" && !fresh.content.isNullOrBlank() && unavailableBody(fresh.content) == null) {
@@ -389,8 +401,25 @@ class OnlineBookDownloader(
             return title to fresh.content
         }
         if (fresh?.status != "skip") return null
-        return readChapterCache(cacheDirectory, chapter.chapterId)
+        return reusableChapter(cacheDirectory, chapter, published)
     }
+}
+
+// A cache checksum proves the pair is intact. The publication record also
+// tells us whether a local import or a failed refresh has superseded it.
+internal fun reusableChapter(
+    directory: File, chapter: OrderedOnlineChapter, published: EpubChapters?,
+): Pair<String, String>? {
+    val id = chapter.chapterId
+    val pair = readChapterCache(directory, id) ?: return null
+    if (cleanChapterTitle(chapter.fallbackTitle) != cleanChapterTitle(pair.first)) return null
+    val illustrated = chapterBodyContent(pair.second).imageUrls.isNotEmpty()
+    if (illustrated && (published == null || "illustrations" in published.missingImages)) return null
+    if (illustrated || published != null && (!published.hasCompleteIds || id in published.ids)) {
+        if (published?.cacheKind != "online" || published.bookId != directory.name ||
+            published.cacheDigests?.opt(id) != FileTools.chapterDigest(directory.name, id, pair.first, pair.second)) return null
+    }
+    return pair
 }
 
 // A nonempty file alone cannot certify a usable chapter. Validate both pieces before

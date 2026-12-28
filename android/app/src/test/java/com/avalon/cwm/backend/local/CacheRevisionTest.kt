@@ -199,7 +199,12 @@ class CacheRevisionTest {
         assertThrows(IllegalArgumentException::class.java) { full.requireReplacement(shelf) }
         assertThrows(IllegalArgumentException::class.java) { full.requireReplacement(partial) }
         val old = setOf("42", "43")
-        requireRetainedCatalogue("11", old, setOf("42", "44"), setOf("42"))
+        requireRetainedCatalogue("11", setOf("44"), setOf("42", "44"), setOf("42"))
+        requireRetainedCatalogue("11", emptySet(), emptySet(), emptySet())
+        val added = assertThrows(IllegalArgumentException::class.java) {
+            requireRetainedCatalogue("11", setOf("101"), setOf("102"), emptySet())
+        }
+        assertTrue(added.message!!.contains("101"))
         assertThrows(IllegalArgumentException::class.java) { requireRetainedCatalogue("11", old, emptySet(), old) }
         assertThrows(IllegalArgumentException::class.java) { requireRetainedCatalogue("11", old, setOf("43"), old) }
     }

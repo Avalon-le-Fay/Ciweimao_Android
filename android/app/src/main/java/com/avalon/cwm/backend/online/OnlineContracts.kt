@@ -21,6 +21,10 @@ val CIWEIMAO_UNREVIEWED_MARKERS = listOf(
     "该章节未审核通过",
     "该章节审核未通过",
     "本章节内容未审核通过",
+    "章节未审核通过",
+    "本章节审核未通过",
+    "本章节未审核通过",
+    "章节审核未通过",
     "章节未审核",
     "内容未审核通过",
     "审核未通过",
@@ -50,7 +54,7 @@ internal fun isReviewNotice(value: String): Boolean {
     val text = value.filterNot(Char::isWhitespace).replaceFirst(noticePrefix, "")
     var found = false
     for (part in text.split(noticeSeparators)) {
-        if (part.isEmpty() || (found && part == "请稍后再试")) continue
+        if (part.isEmpty() || (found && (part == "请稍后再试" || part == "请稍后重试"))) continue
         var rest = part.replaceFirst(noticePrefix, "")
         if (rest.isEmpty()) return false
         while (rest.isNotEmpty()) {

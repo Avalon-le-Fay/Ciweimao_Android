@@ -93,6 +93,7 @@ class OnlineAccountRepository internal constructor(
                 JsonFiles.write(accountFile, payload)
                 latest = null
                 cachedClient = next
+                AccountLoginSessions.retire(revision)
                 revision = UUID.randomUUID().toString()
                 revision
             }
@@ -105,6 +106,7 @@ class OnlineAccountRepository internal constructor(
             latest = null
             check(!accountFile.exists() || accountFile.delete()) { "清除登录信息失败，请重试" }
             cachedClient = null
+            AccountLoginSessions.retire(revision)
             revision = UUID.randomUUID().toString()
             revision
         }
@@ -113,6 +115,7 @@ class OnlineAccountRepository internal constructor(
     @Synchronized internal fun stop() {
         latest = null
         stopped = true
+        AccountLoginSessions.retire(revision)
         cachedClient = null
     }
 

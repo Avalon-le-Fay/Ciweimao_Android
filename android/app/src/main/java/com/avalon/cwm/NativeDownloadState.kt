@@ -120,7 +120,7 @@ internal fun previousDownloadMessage(payload: JSONObject): String? {
     return when (payload.optString("type")) {
         "completed" -> if ((payload.optJSONArray("optional_missing")?.length() ?: 0) > 0)
             "已保存，部分附加目录缺失" else "已保存到 " + payload.optString("directory", "所选目录")
-        "error" -> summary("saved_names", "已保存") + summary("failed_names", "未保存") +
+        "error" -> summary(if (payload.has("files")) "files" else "saved_names", "已保存") + summary("failed_names", "未保存") +
             payload.optString("error", "保存失败")
         else -> null
     }

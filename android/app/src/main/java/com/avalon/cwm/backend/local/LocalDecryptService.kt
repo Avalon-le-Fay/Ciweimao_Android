@@ -261,6 +261,7 @@ class LocalDecryptService(
 
         val encryptedBook = File(paths.data, bookId.toString())
         val chapterFiles = indexVerifiedChapterFiles(encryptedBook, ::checkActive)
+        requireRetainedCatalogue(rawBookId, emptySet(), book.divisions.chapterIds(), chapterFiles.keys)
         val keyFiles = indexCacheKeys(paths.keys, chapterFiles.keys, ::checkActive)
         val total = book.divisions.sumOf { it.chapters.size }.coerceAtLeast(1)
         var done = 0
@@ -273,8 +274,9 @@ class LocalDecryptService(
 
         var epubResult: EpubWriter.Result? = null
         val deferredCache = linkedMapOf<File, String>()
+        val cacheDigests = mutableMapOf<String, String>()
         BookPublication.write(
-            paths, stem, deferredCache = deferredCache, failures = { failed },
+            paths, stem, deferredCache = deferredCache, cacheDigests = cacheDigests, failures = { failed },
             // Even chapters marked as never downloaded may exist in an earlier online export.
             unavailable = { total - processed - failed },
             epubResult = { epubResult }, checkActive = ::checkActive,
@@ -314,6 +316,7 @@ class LocalDecryptService(
                         }
 
                         if (current == null) reused += 1
+                        cacheDigests[chapterId] = FileTools.chapterDigest(bookId.toString(), chapterId, "", chapter.content)
                         // 成品排版：段首两个全角空格，段间空一行；缓存里仍是原始正文。
                         chapter.content = formatBodyParagraphs(chapter.content)
                         completeBook.append(chapter.title).append("\n\n")

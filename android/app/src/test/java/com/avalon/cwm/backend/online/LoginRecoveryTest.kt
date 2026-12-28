@@ -138,6 +138,44 @@ class LoginRecoveryTest {
         assertEquals(1, sends)
     }
 
+    @Test fun passwordResetDispatchExcludesBothResendAndSubmissionUntilReply() {
+        prepareReset()
+        assertThrows(IOException::class.java) {
+            PasswordResetSessions.sendOnce(login, config) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    PasswordResetSessions.sendOnce(login, config) { error("second send") }
+                }
+                assertThrows(IllegalArgumentException::class.java) {
+                    PasswordResetSessions.modify(login, config) { error("racing submission") }
+                }
+                throw IOException("uncertain")
+            }
+        }
+        PasswordResetSessions.sendOnce(login, config) { JSONObject() }
+        PasswordResetSessions.modify(login, config) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PasswordResetSessions.sendOnce(login, config) { error("send during submission") }
+            }
+            JSONObject().put("code", CIWEIMAO_OK_CODE)
+        }
+    }
+
+    @Test fun stoppingAnOldBackendOnlyReleasesItsOwnPendingLoginForms() {
+        val dir = java.nio.file.Files.createTempDirectory("login-forms").toFile()
+        try {
+            val live = AccountLoginSessions.get(login, config)
+            repeat(20) {
+                val old = OnlineAccountRepository(dir.resolve("offline"), null)
+                AccountLoginSessions.get(login, config.copy(loginRevision = old.revision))
+                old.stop()
+            }
+            assertSame(live, AccountLoginSessions.get(login, config))
+        } finally {
+            AccountLoginSessions.clear()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun prepareReset() {
         PasswordResetSessions.get(login, config, { require(it == config.loginRevision) }) { CiweimaoAuth.PasswordResetSession(login, "fixture", "dummy") }
     }

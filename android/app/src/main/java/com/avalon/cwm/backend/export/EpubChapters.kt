@@ -19,6 +19,8 @@ internal class EpubChapters(
     val missingImages: Set<String> = emptySet(),
     val illustrations: List<String> = emptyList(),
     val illustrationsKnown: Boolean = false,
+    val cacheKind: String? = null,
+    val cacheDigests: JSONObject? = null,
 ) {
     val hasCompleteIds: Boolean get() = bookId != null && count > 0 && ids.size == count
 
@@ -51,6 +53,27 @@ internal class EpubChapters(
         val old = localBodies(oldEpub) ?: return false
         val updated = next.localBodies(nextEpub) ?: return false
         return old.all { (id, body) -> body == updated[id] }
+    }
+
+    // Editions before 2.1.7 lack chapter IDs. Compare the rendered body
+    // (including the heading), preserving multiplicity and order on append.
+    fun coversLegacy(previous: File, replacement: File): Boolean {
+        if (!previous.isFile || FileTools.isSymbolicLink(previous)) return false
+        fun bodies(file: File): List<String> = ZipFile(file).use { zip ->
+            zip.entries().asSequence().mapNotNull { entry ->
+                val match = chapter.matchEntire(entry.name) ?: return@mapNotNull null
+                if (match.groupValues[2] == "p") return@mapNotNull null
+                val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                val body = html.substringAfter("<body>", "").substringBefore("</body>", "")
+                if (body.endsWith("</h1><p>本章节内容未审核通过</p>")) return@mapNotNull null
+                check(body.isNotBlank()) { "无法核对旧版章节内容，请保留原件并另存" }
+                FileTools.sha256(body)
+            }.toList()
+        }
+        val old = bodies(previous)
+        if (old.size != count) return false
+        val updated = bodies(replacement).iterator()
+        return old.all { expected -> updated.asSequence().any { it == expected } }
     }
 
     private fun localBodies(epub: File): Map<String, Pair<String, String>>? {
@@ -122,12 +145,13 @@ internal class EpubChapters(
             JsonFiles.write(cache, entry.toJson())
         }
 
-        fun local(output: File, stem: String): EpubChapters? {
+        @JvmOverloads
+        fun local(output: File, stem: String, includeRemoved: Boolean = false): EpubChapters? {
             val epub = File(output, "$stem.epub")
             val cache = index(output, stem)
             val digest = JsonFiles.readObject(FileTools.publicationInfo(output, stem))?.opt("chapters_sha256")
             if (digest == null && epub.exists()) return read(epub)
-            if (!epub.exists() && !File(output, "$stem.txt").isFile) return null
+            if ((!includeRemoved || digest == null) && !epub.exists() && !File(output, "$stem.txt").isFile) return null
             if (digest == null && !cache.exists()) return null
             val error = "无法核对成品章节，已保留原成品"
             check(!FileTools.isSymbolicLink(cache)) { error }
@@ -145,7 +169,8 @@ internal class EpubChapters(
             val missing = if (value.optBoolean("missing_illustrations")) setOf("illustrations") else emptySet()
             val images = if (value.has("illustrations")) value.getJSONArray("illustrations") else JSONArray()
             val illustrations = List(images.length()) { images.getString(it) }
-            return EpubChapters(id as? String, ids, count, missing, illustrations, value.has("illustrations"))
+            return EpubChapters(id as? String, ids, count, missing, illustrations, value.has("illustrations"),
+                value.opt("cache_kind") as? String, value.optJSONObject("cache_digests"))
         }
 
         private val chapter = Regex("""(?:OEBPS/chapters/chapter|EPUB/chap)_[0-9]+(?:_b([0-9]+)_([cp])([0-9]+))?\.xhtml""")

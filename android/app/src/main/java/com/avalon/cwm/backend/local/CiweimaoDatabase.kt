@@ -78,11 +78,17 @@ class CiweimaoDatabase private constructor(
         val output = mutableListOf<LibraryBookSummary>()
         val seen = mutableSetOf<String>()
         for (table in listOf("shelf_book_info", "book_info")) {
+            var populated = false
             querySafely("SELECT book_id, book_info FROM $table", emptyArray())?.use { cursor ->
                 while (cursor.moveToNext()) {
                     val id = cursor.getString(0) ?: continue
+                    populated = true
                     if (id in seen) continue
-                    val info = parseBookInfo(cursor.getString(1)) ?: continue
+                    val info = parseBookInfo(cursor.getString(1))
+                        ?: if (table == "shelf_book_info") parseBookInfo(queryFirstString(
+                            "SELECT book_info FROM book_info WHERE book_id = ? LIMIT 1", arrayOf(id),
+                        )) else null
+                    if (info == null) continue
                     seen.add(id)
                     output += LibraryBookSummary(
                         id = id,
@@ -92,7 +98,8 @@ class CiweimaoDatabase private constructor(
                     )
                 }
             }
-            if (output.isNotEmpty()) break
+            // A populated shelf defines membership even if every title is damaged.
+            if (populated) break
         }
         return output
     }
@@ -108,7 +115,12 @@ class CiweimaoDatabase private constructor(
         if (external) require(!database.hasCacheTriggers()) {
             "原来源的缓存表含有触发器，无法确认书架与进度不受影响，仅可清理内部文件"
         }
-        val references = CacheChapterReferences(selected)
+        if (external) require(catalogueSupport(database::tableColumns).export) {
+            "原来源缺少可读卷章目录，仅可删除内部副本"
+        }
+        val readable = if (external) selected.associateWith { database.readCatalogue(it, checkActive).chapterIds() }
+            else null
+        val references = CacheChapterReferences(selected, readable)
         for (table in listOf("catalog1", "chapter_info")) {
             val columns = database.tableColumns(table)
             if ("chapter_id" !in columns) continue
@@ -303,9 +315,12 @@ internal fun catalogueSupport(columns: (String) -> Set<String>): CatalogueSuppor
     )
 }
 
-internal fun requireRetainedCatalogue(bookId: String, old: Set<String>, next: Set<String>, cached: Set<String>) {
-    require((old.isEmpty() || next.isNotEmpty()) && cached.none { it in old && it !in next }) {
-        "新数据库缺少书籍 $bookId 的缓存章节索引，已保留原数据库"
+/** Check actual files against the reader's view. Old metadata may itself
+ * be broken, so it cannot be a prerequisite for importing a repair. */
+internal fun requireRetainedCatalogue(bookId: String, incoming: Set<String>, next: Set<String>, cached: Set<String>) {
+    val missing = (incoming + cached) - next
+    require(missing.isEmpty()) {
+        "书籍 $bookId 的章节 ${missing.take(8).joinToString()} 无法对应卷章目录（共 ${missing.size} 章），已停止处理，请核对数据库与章节文件"
     }
 }
 
@@ -359,7 +374,7 @@ private fun SQLiteDatabase.readCatalogue(bookId: String, checkActive: () -> Unit
     return volumes.values.sortedBy { it.first }.map { it.second }
 }
 
-private fun List<Division>.chapterIds(): Set<String> =
+internal fun List<Division>.chapterIds(): Set<String> =
     flatMapTo(mutableSetOf()) { division -> division.chapters.map { it.id.toString() } }
 
 internal fun SQLiteDatabase.checkReplacement(paths: RuntimePaths, incoming: File, checkActive: () -> Unit) {
@@ -371,17 +386,37 @@ internal fun SQLiteDatabase.checkReplacement(paths: RuntimePaths, incoming: File
     try {
         val supported = previous?.let { catalogueSupport(it::tableColumns) }
         supported?.requireReplacement(next)
-        if (!next.export) return
         // Include the first import and books retained through an incremental merge.
         val ids = (paths.data.checkedChildren() + incoming.checkedChildren())
             .filter { it.isDirectory && it.name.all(Char::isDigit) }.map { it.name }.toSet()
+        val resumeDirectories = mutableMapOf<String, MutableList<File>>()
+        // A book can still rely on local resume text when the source folder is empty.
+        for (stem in paths.textCache.checkedChildren()) {
+            checkActive()
+            if (!stem.isDirectory || FileTools.isSymbolicLink(stem)) continue
+            for (book in stem.checkedChildren()) {
+                if (book.name in ids && book.isDirectory && !FileTools.isSymbolicLink(book)) {
+                    resumeDirectories.getOrPut(book.name) { mutableListOf() }.add(book)
+                }
+            }
+        }
         for (id in ids) {
             checkActive()
-            val current = readCatalogue(id, checkActive).chapterIds()
-            if (previous == null || supported?.export != true) continue
-            val old = previous.readCatalogue(id, checkActive).chapterIds()
-            if (old.isEmpty()) continue
-            requireRetainedCatalogue(id, old, current, indexChapterFiles(File(paths.data, id)).keys)
+            val cached = indexChapterFiles(File(paths.data, id)).keys.toMutableSet()
+            val added = indexChapterFiles(File(incoming, id)).keys
+            if (cached.isEmpty() && added.isEmpty() && id !in resumeDirectories) continue
+            val current = if (next.export) readCatalogue(id, checkActive).chapterIds() else emptySet()
+            for (book in resumeDirectories[id].orEmpty()) {
+                for (name in checkNotNull(book.list()) { "无法读取本地续传目录" }) {
+                    checkActive()
+                    val chapter = chapterFileId(name) ?: continue
+                    if (chapter in current || chapter in cached || name != "$chapter.txt") continue
+                    val stamp = FileTools.readCachedText(File(book, ".$name.sha256")) ?: continue
+                    val text = FileTools.readCachedText(File(book, name)) ?: continue
+                    if (stamp == FileTools.chapterDigest(id, chapter, "", text)) cached += chapter
+                }
+            }
+            requireRetainedCatalogue(id, added, current, cached)
         }
     } finally {
         previous?.close()

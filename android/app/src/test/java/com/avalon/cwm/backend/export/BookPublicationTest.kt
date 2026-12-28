@@ -96,6 +96,26 @@ class BookPublicationTest {
         assertEquals(3, EpubChapters.read(old)?.ids?.size)
     }
 
+    @Test fun legacyChapterBodiesMustBeCoveredEvenWhenCountIsUnchanged() {
+        val paths = RuntimePaths(temp.newFolder())
+        fun entries(vararg ids: Int, legacy: Boolean = false) = buildMap {
+            put("OEBPS/content.opf", "<dc:identifier>ciweimao_123_abc</dc:identifier>")
+            ids.forEachIndexed { i, id ->
+                val suffix = if (legacy) "" else "_b123_c$id"
+                put("OEBPS/chapters/chapter_${i + 1}$suffix.xhtml", "<body><h1>第$id 章</h1><p>正文$id</p></body>")
+            }
+        }
+        publishEntries(paths, "original", entries(1, 2, legacy = true))
+        for (ids in listOf(intArrayOf(1, 3), intArrayOf(1, 3, 4), intArrayOf(2, 1))) {
+            assertThrows(IllegalStateException::class.java) {
+                publishEntries(paths, "lost", entries(*ids))
+            }
+            assertEquals("original", paths.output.resolve("示例.txt").readText())
+        }
+        publishEntries(paths, "append", entries(1, 2, 3))
+        assertEquals("append", paths.output.resolve("示例.txt").readText())
+    }
+
     @Test fun legacyEpubStillProtectsBookNumberAndChapterCount() {
         val paths = RuntimePaths(temp.newFolder())
         publishEntries(paths, "v1", mapOf(

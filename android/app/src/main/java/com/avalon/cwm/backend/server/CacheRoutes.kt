@@ -82,7 +82,8 @@ internal class CacheRoutes(
         }
         val path = payload.optString("path").trim()
         val result = if (path.isNotEmpty()) {
-            runtime.cache.importCombined(path)
+            val resolved = requireNotNull(payload.optJSONObject("expected_resolved")) { "请先重新检测单目录路径" }
+            runtime.cache.importCombined(path, resolved)
         } else {
             val split = splitPaths(payload)
             require(split.none(String::isBlank)) { "分散导入需要同时填写数据库、加密章节和密钥三个路径" }

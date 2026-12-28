@@ -67,7 +67,11 @@ internal object BookPublication {
             val info = FileTools.publicationInfo(paths.output, stem)
             val epub = File(paths.output, "$stem.epub")
             val txt = File(paths.output, "$stem.txt")
-            if (!epub.exists() && !txt.exists()) return true
+            if (!epub.exists() && !txt.exists()) {
+                // Interrupted last-format deletion can leave the only remaining
+                // chapter files behind. Leave them intact and use the other name.
+                return !File(paths.chapterOutput, stem).let { it.exists() && it.list()?.isEmpty() != true }
+            }
             if (info.exists()) {
                 val record = JsonFiles.readObject(info) ?: return false
                 return record.optString("book_id") == bookId && record.opt("selection") == key
@@ -112,6 +116,7 @@ internal object BookPublication {
     fun checkExport(
         paths: RuntimePaths, destination: File, stem: String, exportEpub: Boolean, exportImages: Boolean = false,
         pictureSource: File? = File(paths.imageCache, stem),
+        exportChapters: Boolean = true,
         coversChapter: (File) -> Boolean = { false },
     ) {
         val previous = File(destination, "$stem.epub")
@@ -135,7 +140,9 @@ internal object BookPublication {
         }
         // Old exports are merged by filename. Renamed chapters can remain, so
         // only use the external file count if there is no readable EPUB.
-        val old = EpubChapters.read(previous) ?: run {
+        if (!exportEpub && !exportChapters) return
+        val old = (if (exportEpub) EpubChapters.read(previous) else null) ?: run {
+            if (!exportChapters) return
             val parts = File(destination, "逐章目录/$stem")
             if (!parts.isDirectory) return
             check(!FileTools.isSymbolicLink(parts) && FileTools.isWithin(parts, destination)) { "无法核对旧分章目录" }
@@ -160,6 +167,9 @@ internal object BookPublication {
         old.checkReplacement(next)
         val missing = next?.missingImages.orEmpty()
         if (exportEpub && previous.isFile) {
+            if (old.ids.isEmpty()) check(old.coversLegacy(previous, File(paths.output, "$stem.epub"))) {
+                "无法确认旧版 EPUB 正文全部保留，请选择空目录"
+            }
             checkImages(previous, File(paths.output, "$stem.epub"), pictures,
                 "illustrations" in missing, "cover" in missing)
         }
@@ -174,6 +184,8 @@ internal object BookPublication {
         checkActive: () -> Unit = {},
         selectionIds: Set<String>? = null,
         deferredCache: Map<File, String> = emptyMap(),
+        cacheDigests: Map<String, String> = emptyMap(),
+        online: Boolean = false,
         generate: (File, File, File, File) -> Unit,
     ) = synchronized(bookLocks[(stem.hashCode() and Int.MAX_VALUE) % bookLocks.size]) {
         checkActive()
@@ -198,7 +210,22 @@ internal object BookPublication {
             }
             val oldIndex = EpubChapters.local(paths.output, stem)
             val result = epubResult()
-            if (!epub.exists() && text.isFile) {
+            val rebuilding = epub.isFile && oldIndex?.hasCompleteIds == true &&
+                oldIndex.illustrationsKnown && JsonFiles.readObject(marker)?.has("chapters_sha256") == true &&
+                try {
+                    ZipFile(epub).use { false }
+                } catch (_: java.util.zip.ZipException) {
+                    true
+                }
+            if (rebuilding || !epub.exists() && text.isFile) {
+                if (rebuilding) {
+                    check(result?.missingCover != true && result?.missingImages == 0 &&
+                        failures() == 0 && unavailable() == 0) { "原 EPUB 损坏，新版不完整，已保留原文件" }
+                    check(JsonFiles.readObject(marker)?.optBoolean("has_cover") != true ||
+                        ZipFile(newEpub).use { z -> z.entries().asSequence().any { EpubChapters.isCover(it.name) } }) {
+                        "原 EPUB 损坏，新版缺少封面，已保留原文件"
+                    }
+                }
                 // Older TXT indexes have no illustration list. The retained
                 // directory must still be accounted for if all URLs disappear.
                 val before = oldIndex?.illustrations.orEmpty()
@@ -222,6 +249,17 @@ internal object BookPublication {
             if (!deduplicated) {
                 checkChapterCount(chapters, previous, nextCount)
                 oldIndex?.checkReplacement(nextChapters)
+                if (oldIndex != null && oldIndex.ids.isEmpty()) {
+                    val partsMatch = previous.orEmpty().all { old ->
+                        val next = File(newChapters, old.name)
+                        old.isFile && !FileTools.isSymbolicLink(old) && next.isFile &&
+                            FileTools.digest(old).contentEquals(FileTools.digest(next))
+                    }
+                    check(partsMatch && (if (epub.exists()) oldIndex.coversLegacy(epub, newEpub)
+                        else previous?.size == oldIndex.count)) {
+                        "无法确认旧版成品的原有正文均已保留，请先备份并移走旧成品"
+                    }
+                }
             }
             if (failed > 0 || missing > 0) {
                 val exists = text.exists() || epub.exists() ||
@@ -282,12 +320,18 @@ internal object BookPublication {
                 // remaining TXT's book, chapter and illustration identities.
                 val index = EpubChapters.index(paths.output, stem)
                 targets += index
-                val contents = entry.toJson().toString()
+                val contents = entry.toJson()
+                    .put("cache_kind", if (online) "online" else "local")
+                    .put("cache_digests", JSONObject(cacheDigests))
+                    .toString()
                 staged(index).writeText(contents, Charsets.UTF_8)
                 FileTools.sha256(contents)
             }
             JsonFiles.write(staged(marker), JSONObject()
                 .put("products", products)
+                .put("has_cover", nextChapters != null && ZipFile(newEpub).use { zip ->
+                    zip.entries().asSequence().any { EpubChapters.isCover(it.name) }
+                })
                 .put("chapters_sha256", chapterIndex)
                 .put("urlmap_sha256", FileTools.sha256(staged(imageMap).readText(Charsets.UTF_8)))
                 .put("parts_sha256", FileTools.sha256(serialized))

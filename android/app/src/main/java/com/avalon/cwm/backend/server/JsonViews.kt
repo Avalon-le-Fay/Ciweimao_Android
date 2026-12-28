@@ -12,6 +12,7 @@ internal fun JSONObject.withCache(cache: CacheRepository): JSONObject {
     return put("cache_revision", snapshot.revision)
         .put("source_mode", snapshot.mode)
         .put("cache_source_delete", snapshot.deleteSource)
+        .put("cache_read_paths", snapshot.readPaths ?: JSONObject.NULL)
         .put("cache_source_paths", snapshot.source?.resolved() ?: JSONObject.NULL)
         .put("cache_source_ids", JSONArray(snapshot.sourceIds))
         .put("local", localBooksJson(snapshot.local))

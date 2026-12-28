@@ -98,6 +98,58 @@ class ExportReceiptTest {
         assertFalse(empty.exists())
     }
 
+    @Test fun updatingOnlyTheShorterTextDoesNotTouchALongerExternalEpub() {
+        publish(1, "original")
+        val txt = "Sample.txt"
+        val epub = "Sample.epub"
+        assertEquals(listOf(txt), export(txt).cleaned)
+        repo.deleteOutputs(listOf(epub))
+        publish(1, "original", "second")
+        assertEquals(listOf(epub), export(epub).cleaned)
+        val saved = destination.resolve(epub).readBytes()
+        repo.deleteOutputs(listOf(txt))
+        publish(1, "revision")
+        assertEquals(listOf(txt), export(txt).cleaned)
+        assertArrayEquals(saved, destination.resolve(epub).readBytes())
+        assertEquals("revision", destination.resolve(txt).readText())
+    }
+
+    @Test fun receiptRecoveryRequiresTheExactBytesOfTheInterruptedCopy() {
+        val txt = "Sample.txt"
+        settings.saveAutoCleanup(false)
+        publish(1, "original")
+        export(txt)
+        publish(1, "new")
+        val target = destination.resolve(txt)
+        ExportReceipt(paths, destination, "Sample").copy(paths.output.resolve(txt), target)
+        publish(1, "next")
+        assertEquals(listOf(txt), export(txt).copied)
+        assertEquals("next", target.readText())
+        publish(1, "later")
+        ExportReceipt(paths, destination, "Sample").copy(paths.output.resolve(txt), target)
+        target.writeText("external")
+        publish(1, "final")
+        assertEquals(listOf(txt), export(txt).failed)
+        assertEquals("external", target.readText())
+    }
+
+    @Test fun interruptedLastFormatRemovalIsRecoveredOnlyForTheOriginalGeneration() {
+        for (matching in listOf(false, true)) {
+            publish(1, "one", "two")
+            val marker = JsonFiles.readObject(FileTools.publicationInfo(paths.output, "Sample"))!!
+            val pending = paths.stateFile(".pending-output-cleanup")
+            JsonFiles.write(pending, JSONObject().put("stem", "Sample")
+                .put("generation", if (matching) marker.getString("generation") else "other"))
+            if (matching) {
+                paths.output.resolve("Sample.txt").delete()
+                paths.output.resolve("Sample.epub").delete()
+            }
+            OutputRepository(paths, settings, { false }, {}).close()
+            assertEquals(!matching, paths.chapterOutput.resolve("Sample").exists())
+            assertFalse(pending.exists())
+        }
+    }
+
     @Test fun differentFormatsKeepIndependentChapterRangesAfterCleanupAndRestart() {
         val txt = "Sample.txt"
         val epub = "Sample.epub"

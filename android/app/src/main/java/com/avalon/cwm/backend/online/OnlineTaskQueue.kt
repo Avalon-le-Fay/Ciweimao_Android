@@ -36,6 +36,7 @@ class OnlineTaskQueue internal constructor(
         var error: String? = null,
         var resolvedName: String = request.displayName,
         val timestamp: Long = System.currentTimeMillis(),
+        var finishedAt: Long? = null,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("task_id", taskId)
@@ -50,6 +51,7 @@ class OnlineTaskQueue internal constructor(
             .put("message", message)
             .put("error", error ?: JSONObject.NULL)
             .put("ts", timestamp / 1000.0)
+            .put("finished_at", finishedAt?.let { it / 1000.0 })
     }
 
     private class Receipt(
@@ -149,6 +151,7 @@ class OnlineTaskQueue internal constructor(
                     taskRevision++
                     queueTotal -= 1
                     task.status = "error"
+                    task.finishedAt = System.currentTimeMillis()
                     task.message = "登录已变化，任务未执行，请重新选择"
                     task.error = task.message
                 }
@@ -165,6 +168,7 @@ class OnlineTaskQueue internal constructor(
             taskRevision++
             waiting.forEach {
                 it.status = "error"
+                it.finishedAt = System.currentTimeMillis()
                 it.message = "下载队列已停止，任务未执行"
                 it.error = it.message
             }
@@ -205,13 +209,15 @@ class OnlineTaskQueue internal constructor(
             .put("tasks", JSONArray(records.map(TaskRecord::toJson)))
     }
 
-    fun clearFinished() {
+    fun clearFinished(taskIds: Set<String>? = null) {
         synchronized(lock) {
-            if (records.removeAll { it.status != "queued" && it.status != "running" && it.status != "verification" }) {
-                taskRevision++
-            }
+            fun selected(task: TaskRecord): Boolean = task.finishedAt != null &&
+                (taskIds == null || task.taskId in taskIds)
+            if (!records.removeAll(::selected)) return
+            taskRevision++
             completedNames.clear()
-            if (current?.let { it.status == "done" || it.status == "error" } == true) current = null
+            completedNames += records.filter { it.status == "done" }.map { it.resolvedName }
+            if (current?.let(::selected) == true) current = null
             if (!running) {
                 queueIndex = 0
                 queueTotal = 0
@@ -335,6 +341,7 @@ class OnlineTaskQueue internal constructor(
                     val message = result.completionMessage()
                     taskRevision++
                     record.status = "done"
+                    record.finishedAt = System.currentTimeMillis()
                     record.percent = 100
                     record.message = message
                     record.resolvedName = result.name
@@ -347,6 +354,7 @@ class OnlineTaskQueue internal constructor(
                 synchronized(lock) {
                     taskRevision++
                     record.status = "error"
+                    record.finishedAt = System.currentTimeMillis()
                     record.verification = null
                     record.error = detail
                     record.message = "失败: $detail"

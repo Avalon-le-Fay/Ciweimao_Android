@@ -79,6 +79,14 @@ object CiweimaoAuth {
         val name = loginName.trim()
         require(name.isNotBlank()) { "请填写手机号或邮箱" }
         require(config.isLatest) { "忘记密码仅支持 2.9.366 协议" }
+        return PasswordResetSessions.sendOnce(name, config) {
+            sendResetCode(name, config, requireCurrent)
+        }
+    }
+
+    private fun sendResetCode(
+        name: String, config: CiweimaoClientConfig, requireCurrent: (String) -> Unit,
+    ): JSONObject {
         val session = passwordResetSession(name, config, requireCurrent)
         val timestamp = System.currentTimeMillis()
         val params = config.baseParameters().apply {
@@ -323,7 +331,21 @@ internal object PasswordResetSessions {
 
     private val entries = linkedMapOf<Triple<String, String, String>, Entry>()
     private const val TTL_MILLIS = 30L * 60L * 1000L
+    private val sending = mutableSetOf<Triple<String, String, String>>()
     private const val MAX_ENTRIES = 16
+
+    fun sendOnce(name: String, config: CiweimaoClientConfig, send: () -> JSONObject): JSONObject {
+        val id = key(name, config)
+        synchronized(this) {
+            require(entries[id]?.submitting != true) { "正在提交密码修改，请稍候" }
+            require(sending.add(id)) { "验证码正在发送，请稍候" }
+        }
+        return try {
+            send()
+        } finally {
+            synchronized(this) { sending.remove(id) }
+        }
+    }
 
     private fun key(name: String, config: CiweimaoClientConfig) =
         Triple(config.loginRevision, name, config.appVersion)
@@ -364,6 +386,7 @@ internal object PasswordResetSessions {
     ): PasswordChange {
         val key = key(name, config)
         val entry = synchronized(this) {
+            require(key !in sending) { "验证码正在发送，请稍候再提交" }
             val current = entries[key]
             require(current != null && System.currentTimeMillis() - current.used <= TTL_MILLIS) {
                 "验证码会话已过期，请重新获取验证码"

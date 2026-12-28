@@ -257,7 +257,7 @@ internal fun onlinePlainText(value: String): String {
     }
 }
 
-private fun cleanChapterTitle(value: String): String =
+internal fun cleanChapterTitle(value: String): String =
     value.replace(Regex("#[0-9A-Za-z]{3,8}$"), "").trim()
 
 private const val AUTHOR_NOTE_SEPARATOR = "\n\n\n——作者的话——\n\n"

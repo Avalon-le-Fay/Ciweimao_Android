@@ -53,6 +53,17 @@ class NativeDownloadStateTest {
         assertEquals(listOf("completed"), events)
     }
 
+    @Test fun partialSaveShowsTheActualNameEvenAfterReopeningThePage() {
+        val event = batch.event("error")
+            .put("saved_names", org.json.JSONArray(listOf("A.txt")))
+            .put("files", org.json.JSONArray(listOf("A-1.txt")))
+            .put("failed_names", org.json.JSONArray(listOf("B.txt")))
+        val message = requireNotNull(previousDownloadMessage(event))
+        assertTrue(message.contains("A-1.txt"))
+        assertTrue(message.contains("B.txt"))
+        assertFalse(message.contains("A.txt"))
+    }
+
     @Test fun postsToAnOldWindowAreRetriedUntilDisplayedAndThenDeduplicated() {
         val state = NativeDownloadState()
         val posted = mutableListOf<JSONObject>()

@@ -26,6 +26,24 @@ class CacheDeletionScopeTest {
         source
     }
 
+    @Test fun externalChapterMustAlsoBeReadableFromTheMainVolumeIndex() {
+        val readable = mapOf("1" to setOf("43"))
+        val refs = CacheChapterReferences(setOf("1"), readable)
+        refs.record("1", "42")
+        assertThrows(IllegalArgumentException::class.java) { refs.inspectBooks(source.books, true) {} }
+        assertTrue(source.books.resolve("1/42.txt").isFile)
+    }
+
+    @Test fun singleFolderProbeIsBoundToTheThreeDetectedPaths() {
+        val resolved = source.resolved()
+        root.resolve("novelCiwei").writeText("other")
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            repo.importCombined(root.path, resolved)
+        }
+        assertTrue(error.message!!.contains("重新检测"))
+        assertFalse(paths.database.exists())
+    }
+
     @Test fun incomingAliasesWinInEitherDirectionWithoutClaimingAnAttachment() {
         val names = listOf("42", "42.txt", "42_1", "42_2.txt")
         for (previous in names) for (incoming in names) {

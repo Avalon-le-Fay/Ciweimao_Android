@@ -3,7 +3,11 @@ package com.avalon.cwm.backend.online
 import com.avalon.cwm.backend.core.Book
 import com.avalon.cwm.backend.core.ChapterAccess
 import com.avalon.cwm.backend.core.RuntimePaths
+import com.avalon.cwm.backend.export.BookPublication
+import com.avalon.cwm.backend.export.EpubChapters
 import com.avalon.cwm.backend.export.EpubWriter
+import com.avalon.cwm.backend.output.OutputRepository
+import com.avalon.cwm.backend.output.OutputSettingsRepository
 import com.avalon.cwm.backend.net.WebContentClient
 import org.junit.Assert.*
 import org.junit.Rule
@@ -33,6 +37,73 @@ class OnlinePublicationTest {
         }
         return downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", ordered, responses,
             cache, paths.imageCache.resolve("Sample"), 0, null)
+    }
+
+    @Test fun resumeRequiresCurrentTitleAndPublishedBodyEvenAfterLocalRevision() {
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        writeChapterCache(cache, "1", "Heading", "original")
+        assemble("original")
+        val published = EpubChapters.local(paths.output, "Sample")!!
+        assertEquals("original", reusableChapter(cache, row, published)?.second)
+        assertNull(reusableChapter(cache, row.copy(fallbackTitle = "Revision"), published))
+        val book = Book(10, "Sample", divisions = mutableListOf(com.avalon.cwm.backend.core.Division(
+            1, "Vol", chapters = mutableListOf(com.avalon.cwm.backend.core.Chapter(1, "Heading", content = "local")),
+        )))
+        BookPublication.write(paths, "Sample") { text, archive, parts, _ ->
+            text.writeText("local")
+            parts.resolve("Heading.txt").writeText("local")
+            EpubWriter(WebContentClient()).write(book, archive)
+        }
+        assertNull(reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample")))
+    }
+
+    @Test fun failedMixedIllustrationRefreshDoesNotKeepRetryingItsExpiredUrl() {
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        images["first"] = com.avalon.cwm.validPng()
+        assemble("正文 <img src='first'>")
+        val expired = "修订 <img src='expired'>"
+        writeChapterCache(cache, "1", "Heading", expired)
+        assertThrows(IllegalStateException::class.java) { assemble(expired) }
+        assertNull(reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample")))
+        images["new"] = com.avalon.cwm.validPng()
+        val fixed = "修订 <img src='new'>"
+        writeChapterCache(cache, "1", "Heading", fixed)
+        assemble(fixed)
+        assertEquals(fixed, reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample"))?.second)
+    }
+
+    @Test fun truncatedEpubCanBeRebuiltFromIntactIndexWithoutAllowingMissingChapters() {
+        assemble("甲", "乙")
+        epub.writeText("truncated")
+        assertThrows(IllegalStateException::class.java) { assemble("甲") }
+        assertEquals("truncated", epub.readText())
+        assemble("甲", "乙")
+        BookPublication.requireIntact(epub)
+    }
+
+    @Test fun cleanupOnlyRemovesPublishedVersionsAndLeavesOtherBooksAndInterruptedWrites() {
+        assemble("old", "retained")
+        cache.resolve(".meta.json").writeText("""{"safe":"Sample","book_id":"10"}""")
+        writeChapterCache(cache, "1", "Heading", "updated")
+        writeChapterCache(cache, "2", "Heading", "retained")
+        writeChapterCache(cache, "3", "new", "unpublished")
+        val foreign = paths.textCache.resolve("Sample/99/1.txt")
+        foreign.parentFile!!.mkdirs()
+        foreign.writeText("local")
+        val repo = OutputRepository(paths, OutputSettingsRepository(paths), { false }, {})
+        repo.deleteOutputs(listOf(txt.name, epub.name))
+        assertEquals("updated", readChapterCache(cache, "1")?.second)
+        assertNull(readChapterCache(cache, "2"))
+        assertEquals("unpublished", readChapterCache(cache, "3")?.second)
+        assertEquals("local", foreign.readText())
+    }
+
+    @Test fun onlyWholeShortReviewNoticesAreDiscarded() {
+        for (notice in listOf("章节未审核通过", "本章节审核未通过", "该章节审核未通过，请稍后重试。")) {
+            assertEquals("pending", unavailableBody(notice))
+            assertNull(unavailableBody("他说，$notice"))
+            assertNull(unavailableBody("$notice 123"))
+        }
     }
 
     @Test fun pureImageChapterCommitsTheResumePairOnlyTogetherWithItsIllustration() {

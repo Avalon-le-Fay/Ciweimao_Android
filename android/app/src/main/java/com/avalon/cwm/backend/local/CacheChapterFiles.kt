@@ -23,7 +23,10 @@ internal fun retainedChapterId(raw: String): String? {
  * The key directory is shared by all books. A reference from an unselected book,
  * in either the catalogue or the actual files, always takes precedence.
  */
-internal class CacheChapterReferences(private val selected: Set<String>) {
+internal class CacheChapterReferences(
+    private val selected: Set<String>,
+    private val readable: Map<String, Set<String>>? = null,
+) {
     private val catalogue = mutableMapOf<String, MutableSet<String>>()
     private val candidates = mutableSetOf<String>()
     private val retained = mutableSetOf<String>()
@@ -59,7 +62,8 @@ internal class CacheChapterReferences(private val selected: Set<String>) {
                 if (external) {
                     // The entire directory is staged. Never include unrelated files,
                     // subdirectories, empty placeholders or uncatalogued chapters.
-                    require(regular && chapter in catalogue[book.name].orEmpty()) {
+                    require(regular && chapter in catalogue[book.name].orEmpty() &&
+                        (readable == null || chapter in readable[book.name].orEmpty())) {
                         "原来源有无法确认归属的文件或子目录，仅可删除内部副本"
                     }
                 }

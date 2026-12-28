@@ -46,6 +46,7 @@ class SafDownloadController(
     internal fun downloadOutputs(treeUri: Uri, request: PendingNativeDownload) {
         worker.execute {
             val savedNames = mutableListOf<String>()
+            val savedFiles = mutableListOf<String>()
             var names = emptyList<String>()
             try {
                 names = parseNames(requireNotNull(request.namesJson))
@@ -70,7 +71,10 @@ class SafDownloadController(
                             versionedDownloadPath(name, versions),
                             name,
                             mimeForName(name),
-                        ).also { savedNames += name }
+                        ).also { actual ->
+                            savedNames += name
+                            savedFiles += actual
+                        }
                     }
                 }
                 onEvent(
@@ -84,6 +88,7 @@ class SafDownloadController(
                 onEvent(
                     request.event("error")
                         .put("saved_names", JSONArray(savedNames))
+                        .put("files", JSONArray(savedFiles))
                         .put("failed_names", JSONArray(names - savedNames.toSet()))
                         .put("error", error.message?.take(1_000) ?: error.javaClass.simpleName),
                 )
@@ -235,7 +240,10 @@ class SafDownloadController(
                 output.flush()
             } ?: error("无法写入所选目录")
         } catch (error: Throwable) {
-            target.delete()
+            if (!runCatching { target.delete() }.getOrDefault(false)) {
+                val actual = runCatching { target.name }.getOrNull() ?: targetName
+                throw IllegalStateException("可能残留不完整文件「$actual」，请核对后删除。\n" + error.message, error)
+            }
             throw error
         }
         val finalName = target.name ?: targetName
@@ -280,7 +288,10 @@ class SafDownloadController(
             existingNames?.add(finalName)
             return finalName
         } catch (error: Throwable) {
-            target.delete()
+            if (!runCatching { target.delete() }.getOrDefault(false)) {
+                val actual = runCatching { target.name }.getOrNull() ?: targetName
+                throw IllegalStateException("可能残留不完整文件「$actual」，请核对后删除。\n" + error.message, error)
+            }
             throw error
         }
     }

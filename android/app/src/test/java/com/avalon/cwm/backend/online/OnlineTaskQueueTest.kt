@@ -13,6 +13,27 @@ class OnlineTaskQueueTest {
 
     private fun result(name: String) = OnlineBookResult(name, 1, 0, 0, 0, emptyList(), 0)
 
+    @Test fun clearOnlyRemovesTerminalTasksAlreadyDisplayed() {
+        val queue = OnlineTaskQueue({ r, _ ->
+            if (r.bookId == "2") error("late failure")
+            result(r.displayName)
+        }, {}, { starts.add(it) })
+        val displayed = queue.enqueue(request("1")).getString("task_id")
+        starts.removeAt(0).run()
+        val second = queue.enqueue(request("2")).getString("task_id")
+        queue.clearFinished(setOf(second))
+        assertEquals(2, queue.tasksSnapshot().getJSONArray("tasks").length())
+        starts.removeAt(0).run()
+        queue.clearFinished(setOf(displayed))
+        val tasks = queue.tasksSnapshot().getJSONArray("tasks")
+        assertEquals(1, tasks.length())
+        val failed = tasks.getJSONObject(0)
+        assertEquals(second, failed.getString("task_id"))
+        assertEquals("late failure", failed.getString("error"))
+        assertTrue(failed.getDouble("finished_at") >= failed.getDouble("ts"))
+        assertEquals("late failure", queue.progressSnapshot().getString("error"))
+    }
+
     @Test fun revisionsRevealShortJobsFailuresAndClearsBetweenPolls() {
         val queue = OnlineTaskQueue({ r, _ ->
             if (r.bookId == "2") error("fixture failure")

@@ -70,7 +70,7 @@ internal class AccountLoginSession {
 
 /** Bounded cache of pending auth sessions; no credentials are written to disk. */
 internal object AccountLoginSessions {
-    private class Entry(val session: AccountLoginSession, var used: Long)
+    private class Entry(val session: AccountLoginSession, val revision: String, var used: Long)
     private val entries = linkedMapOf<String, Entry>()
     private const val TTL_MILLIS = 30L * 60L * 1000L
 
@@ -83,7 +83,14 @@ internal object AccountLoginSessions {
         val existing = entries[key]
         if (existing != null) { existing.used = now; return existing.session }
         require(entries.size < 16) { "待完成的账号登录过多，请稍后再试" }
-        return AccountLoginSession().also { entries[key] = Entry(it, now) }
+        return AccountLoginSession().also { entries[key] = Entry(it, config.loginRevision, now) }
+    }
+
+    // A new backend can overlap shutdown of the previous one. Only retire
+    // entries created by the revision that has actually ended.
+    @Synchronized
+    fun retire(revision: String) {
+        entries.entries.removeAll { it.value.revision == revision }
     }
 
     @Synchronized

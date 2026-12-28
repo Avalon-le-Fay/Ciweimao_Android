@@ -22,14 +22,36 @@ internal class ExportReceipt(paths: RuntimePaths, private val destination: File,
     // avoids storing thousands of identical ID lists for individual chapter files.
     private data class Group(val ids: Set<String>, val files: Map<String, String>)
 
-    private val groups = readPrevious()
+    private val pending = File(receipt.parentFile, receipt.name + ".pending")
+    private val planned = mutableMapOf<String, String>()
+    private val groups = recoverPending(readPrevious())
     private val previous = buildMap<String, String> {
         for (group in groups) if (index?.ids?.containsAll(group.ids) == true) putAll(group.files)
     }
     private val written = ConcurrentHashMap<String, String>()
 
-    private fun readPrevious(): List<Group> {
-        val data = JsonFiles.readObject(receipt) ?: return emptyList()
+    // Journal intended bytes before rename. On restart only a verified target
+    // can acquire its new receipt. Unmatched paths keep the previous record.
+    private fun recoverPending(saved: List<Group>): List<Group> {
+        if (!pending.exists()) return saved
+        val restored = readPrevious(pending).mapNotNull { group ->
+            val files = group.files.filter { (relative, hash) ->
+                val target = File(destination, relative)
+                target.isFile && FileTools.isWithin(target, destination) &&
+                    !FileTools.isSymbolicLink(target) && digest(target) == hash
+            }
+            if (files.isEmpty()) null else Group(group.ids, files)
+        }
+        if (restored.isEmpty()) return saved
+        val replaced = restored.flatMapTo(mutableSetOf()) { it.files.keys }
+        val merged = saved.map { Group(it.ids, it.files - replaced) }.filter { it.files.isNotEmpty() } + restored
+        persist(merged)
+        check(pending.delete()) { "无法清除导出恢复记录" }
+        return merged
+    }
+
+    private fun readPrevious(recordFile: File = receipt): List<Group> {
+        val data = JsonFiles.readObject(recordFile) ?: return emptyList()
         // Previous versions stored a single group at the top level.
         val records = data.optJSONArray("groups") ?: JSONArray().put(data)
         val seen = mutableSetOf<String>()
@@ -84,6 +106,19 @@ internal class ExportReceipt(paths: RuntimePaths, private val destination: File,
         }
     }
 
+    @Synchronized
+    private fun plan(entries: Map<String, String>) {
+        if (index == null || entries.isEmpty()) return
+        val updated = planned + entries
+        JsonFiles.write(pending, JSONObject().put("book_id", index.bookId)
+            .put("ids", JSONArray(index.ids)).put("files", JSONObject(updated)))
+        planned.putAll(entries)
+    }
+
+    fun planAttachments(entries: List<OptionalOutputEntry>) {
+        plan(entries.associate { it.archivePath to digest(it.source) })
+    }
+
     fun copy(source: File, target: File) {
         require(source.isFile && !FileTools.isSymbolicLink(source) && source.canonicalFile != target.canonicalFile)
         val relative = target.relativeTo(destination).invariantSeparatorsPath
@@ -101,6 +136,10 @@ internal class ExportReceipt(paths: RuntimePaths, private val destination: File,
             }
             check(temporary.length() == source.length() && digest(temporary) == expected) { "复制结果校验失败" }
             checkTarget(temporary, target)
+            if (index != null && planned[relative] != expected) {
+                check('/' !in relative || relative !in planned) { "导出期间附件已变化" }
+                plan(mapOf(relative to expected))
+            }
             FileTools.replaceFile(temporary, target)
             written[relative] = expected
         } finally {
@@ -117,14 +156,19 @@ internal class ExportReceipt(paths: RuntimePaths, private val destination: File,
             }
         }
         byIds.getOrPut(index.ids) { mutableMapOf() }.putAll(written)
+        persist(byIds.map { Group(it.key, it.value) })
+        pending.delete()
+    }
+
+    private fun persist(recordsToSave: List<Group>) {
         val records = JSONArray()
-        for ((ids, files) in byIds) {
+        for ((ids, files) in recordsToSave) {
             val digests = JSONObject()
             files.forEach { (name, hash) -> digests.put(name, hash) }
             records.put(JSONObject().put("ids", JSONArray(ids)).put("files", digests))
         }
         JsonFiles.write(receipt, JSONObject()
-            .put("book_id", index.bookId)
+            .put("book_id", requireNotNull(index).bookId)
             .put("groups", records))
     }
 

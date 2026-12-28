@@ -35,6 +35,18 @@ class OutputRepository(
 
     init {
         cleanupOrphanedDownloads()
+        synchronized(RuntimePublication) {
+            val pending = JsonFiles.readObject(cleanupFile)
+            val stem = pending?.opt("stem") as? String
+            if (stem != null && FileTools.directOutputFile(paths.output, "$stem.txt") != null &&
+                stem.isNotBlank() && stem != "." && stem != ".." && File(stem).name == stem) {
+                val current = JsonFiles.readObject(FileTools.publicationInfo(paths.output, stem))
+                if (current?.opt("generation") == pending.opt("generation") && current != null) {
+                    purgeResidue(stem, pending.opt("cache_id") as? String)
+                }
+                cleanupFile.delete()
+            }
+        }
     }
 
     @Synchronized
@@ -412,7 +424,16 @@ class OutputRepository(
         return crc.value
     }
 
-    private fun removeProduct(file: File): Boolean = try {
+    private val cleanupFile get() = paths.stateFile(".pending-output-cleanup")
+
+    private fun removeProduct(file: File, cacheId: String?): Boolean = try {
+        val stem = file.nameWithoutExtension
+        val marker = JsonFiles.readObject(FileTools.publicationInfo(paths.output, stem))
+        val sibling = File(paths.output, "$stem." + if (file.extension.equals("txt", true)) "epub" else "txt")
+        if (!sibling.exists() && marker?.opt("generation") is String) {
+            JsonFiles.write(cleanupFile, JSONObject().put("stem", stem).put("cache_id", cacheId)
+                .put("generation", marker.getString("generation")))
+        }
         if (file.extension.equals("epub", ignoreCase = true)) EpubChapters.keepTextIndex(file)
         file.delete()
     } catch (_: Exception) {
@@ -447,7 +468,7 @@ class OutputRepository(
         names.forEach { name ->
             val file = FileTools.directOutputFile(paths.output, name)
             val cacheId = file?.takeIf { it.isFile }?.let { bookIdForSafeName(it.nameWithoutExtension) }
-            if (file == null || !file.isFile || !removeProduct(file)) {
+            if (file == null || !file.isFile || !removeProduct(file, cacheId)) {
                 failed += name
             } else {
                 deleted += file.name
@@ -469,7 +490,13 @@ class OutputRepository(
                 it.extension.lowercase(Locale.ROOT) in setOf("txt", "epub") }) return emptyList()
         val purged = mutableListOf<String>()
         removeGeneratedDirectory(paths.chapterOutput, stem, "txt/$stem", purged)
-        removeGeneratedDirectory(paths.textCache, stem, "cache/texts/$stem", purged)
+        val index = runCatching { EpubChapters.local(paths.output, stem, includeRemoved = true) }.getOrNull()
+        val owner = index?.bookId
+        if (owner != null && index.cacheKind == "local") {
+            val directory = File(paths.textCache, stem)
+            purgePublishedChapters(File(directory, owner), index, online = false)
+            if (directory.delete()) purged += "cache/texts/$stem"
+        }
         removeGeneratedDirectory(paths.imageCache, stem, "cache/images/$stem", purged)
         File(paths.imageCache, ".$stem.urlmap.json").delete()
         EpubChapters.index(paths.output, stem).delete()
@@ -480,14 +507,44 @@ class OutputRepository(
             .filter { it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("txt", "epub") }
             .map { it.nameWithoutExtension }.distinct().any { other ->
                 val marker = FileTools.publicationInfo(paths.output, other)
-                val owner = JsonFiles.readObject(marker)?.optString("book_id")?.takeIf { it.toLongOrNull() != null }
-                owner == cacheId || (owner == null && (other.startsWith("${stem}_节选") ||
+                val otherId = JsonFiles.readObject(marker)?.optString("book_id")?.takeIf { it.toLongOrNull() != null }
+                otherId == cacheId || (otherId == null && (other.startsWith("${stem}_节选") ||
                     runCatching { EpubChapters.local(paths.output, other)?.bookId == cacheId }.getOrDefault(true)))
             }
         cacheId?.takeUnless { shared }?.let { bookId ->
-            removeGeneratedDirectory(paths.outputCache, bookId, "cache/$bookId", purged)
+            val directory = File(paths.outputCache, bookId)
+            if (index?.bookId == bookId && index.cacheKind == "online") {
+                purgePublishedChapters(directory, index, online = true)
+            }
+            if (!FileTools.isSymbolicLink(directory) && directory.list()?.all { it == ".meta.json" } == true) {
+                removeGeneratedDirectory(paths.outputCache, bookId, "cache/$bookId", purged)
+            }
         }
+        cleanupFile.delete()
         return purged
+    }
+
+    // A failed refresh may already have stored new chapters under the same
+    // title. Remove only byte-identical cache entries from this publication.
+    private fun purgePublishedChapters(directory: File, index: EpubChapters, online: Boolean) {
+        val hashes = index.cacheDigests ?: return
+        if (!directory.isDirectory || FileTools.isSymbolicLink(directory) ||
+            !FileTools.isWithin(directory, if (online) paths.outputCache else paths.textCache)) return
+        for (id in index.ids) {
+            val body = File(directory, "$id.txt")
+            val title = File(directory, "$id.title")
+            val stamp = File(directory, if (online) ".$id.sha256" else ".$id.txt.sha256")
+            if (online && File(directory, ".$id.previous.json").exists()) continue
+            val raw = FileTools.readCachedText(body) ?: continue
+            val heading = if (online) FileTools.readCachedText(title) ?: continue else ""
+            val hash = FileTools.chapterDigest(directory.name, id, heading, raw)
+            if (hash != hashes.opt(id) || hash != FileTools.readCachedText(stamp)) continue
+            if (body.delete()) {
+                stamp.delete()
+                if (online) title.delete()
+            }
+        }
+        if (!online) directory.delete()
     }
 
     private fun removeGeneratedDirectory(
@@ -593,6 +650,7 @@ class OutputRepository(
                 BookPublication.checkExport(paths, destination, stem,
                     exportEpub = group.any { it.file.extension.equals("epub", ignoreCase = true) },
                     exportImages = options.images,
+                    exportChapters = options.chapters,
                     pictureSource = if (options.images) optionalSourceDirectory(stem, "images") else null,
                     coversChapter = receipt::coversChapter)
                 group.forEach { receipt.checkTarget(it.file, File(destination, it.name)) }
@@ -644,8 +702,17 @@ class OutputRepository(
                 false
             }
         }
+        val planFailed = mutableSetOf<String>()
+        for ((stem, attachments) in entries.groupBy { it.archivePath.substringAfter('/').substringBefore('/') }) {
+            try {
+                receipts.getValue(stem).planAttachments(attachments)
+            } catch (_: Exception) {
+                planFailed += stem
+            }
+        }
         fun copyEntry(entry: OptionalOutputEntry): Boolean = try {
             val stem = entry.archivePath.substringAfter('/').substringBefore('/')
+            check(stem !in planFailed)
             receipts.getValue(stem).copy(entry.source, File(destination, entry.archivePath))
             true
         } catch (_: Exception) {
@@ -714,7 +781,7 @@ class OutputRepository(
                             continue
                         }
                         val cacheId = bookIdForSafeName(source.nameWithoutExtension)
-                        if (removeProduct(source)) {
+                        if (removeProduct(source, cacheId)) {
                             cleaned += name
                             purged += purgeResidue(source.nameWithoutExtension, cacheId)
                         } else {

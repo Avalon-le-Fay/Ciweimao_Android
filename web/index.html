@@ -759,7 +759,7 @@ html[data-theme="dark"] .dl-sheet-card{background-color:rgba(28,28,32,0.86)}
 @keyframes dlSheetIn{from{transform:translateY(16px) scale(.94);opacity:0}to{transform:none;opacity:1}}
 
 /* ===== 通用确认框（替代原生 confirm；玻璃拟态 + GSAP 弹性）===== */
-#cfm-mask{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:120;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.45)}
+#cfm-mask{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:150;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.45)}
 #cfm-mask.show{display:flex}
 .cfm-box{width:100%;max-width:340px;max-height:90vh;overflow:auto;overflow-wrap:anywhere;border-radius:20px;padding:24px 22px 20px;text-align:center;
   background:rgba(255,255,255,0.86);-webkit-backdrop-filter:blur(22px) saturate(1.4);backdrop-filter:blur(22px) saturate(1.4);
@@ -3249,11 +3249,12 @@ function applyLocalLists(local,library,snapshot){
   cacheRevision=revision;cacheSourceDelete=sourceDelete;cacheSourceMode=sourceMode;
   cacheSourceIds=new Set(Array.isArray(snapshot.cache_source_ids)?snapshot.cache_source_ids.map(String):[]);
   cacheSourcePaths=sourcePaths(snapshot.cache_source_paths);
+  const readPaths=cacheSourcePaths||sourcePaths(snapshot.cache_read_paths);
   const summary=$('#cache-current-source');
   const mode={combined:'同一目录',split:'分散路径',root_split:'Root 读取'}[snapshot.source_mode];
   $('#cache-refresh-mode').textContent=mode?'刷新来源　'+mode:'尚未保存导入来源';
   summary.textContent=(mode?'当前来源　'+mode:'当前没有已确认的来源')+
-    (cacheSourcePaths?'\n'+displaySourcePaths(cacheSourcePaths):'，仅可清理内部副本');
+    (sourceDelete?'':'，仅可清理内部副本')+(readPaths?'\n'+displaySourcePaths(readPaths):'');
   if(changed&&summary.dataset.loaded){
     // 不因其他页面导入而丢弃未保存的编辑内容。
     loadSources();
@@ -3804,7 +3805,8 @@ window.cwmNativeDownloadResult=result=>{
     const summary=(saved.length?'已保存 '+saved.length+' 个，其余文件':'')+'保存失败: '+(result.error||'未知错误');
     if(submitted){
       const failed=Array.isArray(result.failed_names)?result.failed_names:submitted.names.filter(name=>!saved.includes(name));
-      showExportReport(summary,{saved_names:saved,failed_names:failed},true);
+      const actual=Array.isArray(result.files)&&result.files.length===saved.length?result.files:saved;
+      showExportReport(summary,{saved_names:actual,failed_names:failed},true);
     }else toast(summary);
   }
   return true;
@@ -3934,7 +3936,9 @@ async function downloadInBrowser(snapshot,options,button){
     const a=document.createElement('a');
     a.href=prepared.url;a.download=prepared.filename||(needsZip?'cwm-outputs.zip':names[0]);a.style.display='none';
     document.body.appendChild(a);a.click();document.body.removeChild(a);
-    toast((needsZip?'已请求下载 ZIP':'已请求下载')+optionalNotice([],missing));
+    const summary=(needsZip?'已请求下载 ZIP':'已请求下载')+optionalNotice([],missing);
+    if(needsZip)showExportReport(summary+'，请在浏览器中核对保存结果',{optional_missing:missing},true);
+    else toast(summary);
     if(button)finishOutputSelection(snapshot,names,[],missing);
   }catch(error){
     toast('下载失败: '+(error&&error.message?error.message:error));
@@ -4043,10 +4047,10 @@ $('#btn-local-delete').onclick=async()=>{
   finally{button.disabled=false;}
 };
 $('#btn-manual-go').onclick=async()=>{
-  const revision=cacheRevision;
+  const revision=cacheRevision,page=pageRevision;
   const ids=$('#manual-input').value.trim().split(/\s+/).filter(Boolean);
   const accepted=await startDecrypt(ids,revision);
-  if(accepted)document.querySelector('.tab[data-tab="local"]').click();
+  if(accepted&&page===pageRevision)document.querySelector('.tab[data-tab="local"]').click();
 };
 
 // 卡片触摸反馈：按下轻压，松手后上抬并短暂显示聚光；卡内控件不带动父卡片。
@@ -4151,6 +4155,7 @@ scheduleUiRevisionCheck();
 
 // ===== 导入缓存 =====
 function srcCard(info, saved, isFav){
+  const resolved=sourcePaths(info.resolved);
   const ok=info.ok;
   const p=esc(info.path);
   return '<div class="card" style="display:block">'
@@ -4165,7 +4170,8 @@ function srcCard(info, saved, isFav){
    +   (isFav?'<span class="icon-act danger" data-delsrc="'+p+'" title="从常用移除">'+icon('trash')+'</span>':'')
    +   '<span class="icon-act" data-editsrc="'+p+'" title="填入输入框修改">'+icon('edit')+'</span>'
    + '</div>'
-   + (ok?'<button class="btn btn-primary btn-sm act-import" data-path="'+p+'">导入到 data/</button>':'')
+   + (ok&&resolved?'<div class="meta" style="white-space:pre-line;overflow-wrap:anywhere">'+esc(displaySourcePaths(resolved))+'</div>'
+     +'<button class="btn btn-primary btn-sm act-import" data-path="'+p+'" data-resolved="'+esc(JSON.stringify(resolved))+'">导入到 data/</button>':'')
    + '</div>';
 }
 
@@ -4211,11 +4217,11 @@ function splitSourceCard(info){
     +'</div>';
 }
 
-async function finishCacheImport(result){
+async function finishCacheImport(result,page){
   toast('导入成功: '+result.books+' 本书 / '+result.chapters+' 章 / '+result.keys+' 密钥');
   loadSources();
   await loadState();
-  document.querySelector('.tab[data-tab="local"]').click();
+  if(page===pageRevision)document.querySelector('.tab[data-tab="local"]').click();
 }
 
 function renderSplitProbe(info,payload){
@@ -4229,6 +4235,7 @@ function renderSplitProbe(info,payload){
     if(!resolved||JSON.stringify(payload)!==JSON.stringify(splitPayload())){
       box.innerHTML='';toast('路径已变化，请重新检测');return;
     }
+    const page=pageRevision;
     button.disabled=true;
     button.textContent='导入中...';
     box.innerHTML='';
@@ -4236,7 +4243,7 @@ function renderSplitProbe(info,payload){
       const r=await api('/api/import',{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,expected_resolved:resolved})
       });
-      if(r.ok) await finishCacheImport(r.result);
+      if(r.ok) await finishCacheImport(r.result,page);
       else toast('导入失败，请重新检测: '+r.error);
     }catch(e){toast('导入结果未确认，请先检查本地缓存');}
   };
@@ -4246,13 +4253,13 @@ function nativeRootBridgeAvailable(){
   return !!(window.CwmAndroid&&window.CwmAndroid.confirmRootImport);
 }
 
-async function startHttpRootImport(payload){
+async function startHttpRootImport(payload,page){
   setRootImportBusy(true,'请在手机超级用户管理器中授权。复制期间请勿关闭 APK 后台服务。');
   try{
     const response=await api('/api/root_import',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
     });
-    if(response.ok) await finishCacheImport(response.result);
+    if(response.ok) await finishCacheImport(response.result,page);
     else toast('Root 导入失败: '+(response.error||'未知错误'));
   }catch(e){
     toast('Root 导入结果未确认，请先检查本地缓存');
@@ -4291,7 +4298,8 @@ $('#btn-root-import').onclick=async()=>{
     toast('请把数据库、加密章节和密钥三个路径填写完整');return;
   }
   setRootImportBusy(true,'请在手机上确认本次导入。');
-  if(await confirmRootRead())await startHttpRootImport(payload);
+  const page=pageRevision;
+  if(await confirmRootRead())await startHttpRootImport(payload,page);
   else setRootImportBusy(false,'');
 };
 window.cwmConfirmRootImport=function(id,error){
@@ -4446,10 +4454,13 @@ function bindImport(box){
   box.querySelectorAll('.act-import').forEach(b=>{
     b.onclick=async()=>{
       if(b.disabled||b.closest('.card')._editing)return;
+      const page=pageRevision;
+      const resolved=sourcePaths(JSON.parse(b.dataset.resolved||'null'));
+      if(!resolved){toast('请重新检测导入目录');return;}
       b.disabled=true; b.textContent='导入中...';
       try{
-        const r=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:b.dataset.path})});
-        if(r.ok)await finishCacheImport(r.result);
+        const r=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:b.dataset.path,expected_resolved:resolved})});
+        if(r.ok)await finishCacheImport(r.result,page);
         else toast('导入失败: '+r.error);
       }catch(e){toast('导入结果未确认，请先检查本地缓存');}
       finally{b.disabled=false;b.textContent='导入到 data/';}
@@ -4997,6 +5008,19 @@ function invalidatePasswordCode(){
   $('#pwd-code-row').style.display='none';
   stopResend($('#btn-pwd-resend'),'重发');
 }
+const resetSends=new Map();
+function resetTarget(){
+  return JSON.stringify(authPayload({login_name:$('#reset-name').value.trim()}));
+}
+function syncResetSend(){
+  const now=Date.now(),button=$('#btn-reset-code');
+  for(const [id,send] of resetSends)if(send.until&&send.until<=now)resetSends.delete(id);
+  const send=resetSends.get(resetTarget());
+  stopResend(button,'获取验证码');
+  if(!send)return;
+  if(send.until)startResend(button,'获取验证码',(send.until-now)/1000);
+  else{button.disabled=true;button.textContent='发送中…';}
+}
 function invalidateResetCode(){
   ++resetInputVersion;
   $('#reset-code').value='';
@@ -5007,10 +5031,10 @@ function invalidateVerificationInputs(){
 }
 $('#pwd-name').addEventListener('input',invalidatePasswordCode);
 $('#pwd-pass').addEventListener('input',invalidatePasswordCode);
-$('#reset-name').addEventListener('input',invalidateResetCode);
-function passwordContext(){
+$('#reset-name').addEventListener('input',()=>{invalidateResetCode();syncResetSend();});
+function passwordContext(sending=false){
   const version=passwordInputVersion;
-  const read=()=>authPayload({login_name:$('#pwd-name').value.trim(),password:$('#pwd-pass').value,ver_code:$('#pwd-code').value.trim()});
+  const read=()=>authPayload({login_name:$('#pwd-name').value.trim(),password:$('#pwd-pass').value,ver_code:sending?'':$('#pwd-code').value.trim()});
   const payload=read();
   return {payload,current:()=>version===passwordInputVersion&&JSON.stringify(read())===JSON.stringify(payload)};
 }
@@ -5046,31 +5070,37 @@ function resetPanel(show){
   if(show){
     $('#reset-name').value=$('#pwd-name').value.trim();
     $('#pwd-pass').value='';$('#pwd-code').value='';
-    $('#reset-name').focus();
+    syncResetSend();$('#reset-name').focus();
   }
 }
 $('#btn-forgot-password').onclick=()=>resetPanel(true);
 $('#btn-reset-cancel').onclick=()=>resetPanel(false);
 $('#btn-reset-code').onclick=async()=>{
-  const name=$('#reset-name').value.trim(),b=$('#btn-reset-code');
+  const name=$('#reset-name').value.trim();
   if(!name){toast('请填写手机号或邮箱');return;}
-  const version=resetInputVersion,payload=authPayload({login_name:name});
-  const current=()=>version===resetInputVersion&&name===$('#reset-name').value.trim()&&payload.login_revision===loginRevision;
-  b.disabled=true;b.textContent='发送中…';
+  const target=resetTarget(),pending=resetSends.get(target);
+  if(pending&&(!pending.until||pending.until>Date.now())){syncResetSend();return;}
+  const state={until:0};
+  resetSends.set(target,state);syncResetSend();
+  const current=()=>target===resetTarget()&&!$('#password-reset-panel').hidden;
   try{
-    const r=await authApi('/api/online/password_reset/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    if(!current())return;
-    if(!r.ok)throw new Error(r.error||'验证码发送失败');
-    toast('验证码已发送');startResend(b,'获取验证码');
+    const r=await authApi('/api/online/password_reset/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body:target});
+    if(!r||typeof r.ok!=='boolean')throw Error('回执不完整');
+    if(!r.ok){resetSends.delete(target);if(current())toast(r.error||'验证码发送失败');return;}
+    state.until=Date.now()+60000;
+    if(current())toast('验证码已发送');
   }catch(e){
-    if(current())toast('验证码发送失败: '+authFailureText(e));
+    state.until=Date.now()+60000;
+    if(current())toast('发送结果未确认，请先检查验证码，稍后再试');
   }finally{
-    if(current()&&!b._resendTimer)stopResend(b,'获取验证码');
+    if(current())syncResetSend();
   }
 };
 $('#btn-reset-submit').onclick=async()=>{
   const name=$('#reset-name').value.trim(), code=$('#reset-code').value.trim(), pass=$('#reset-pass').value, confirm=$('#reset-pass-confirm').value, b=$('#btn-reset-submit');
   if(!name||!code||!pass){toast('请填写完整的改密信息');return;} if(pass!==confirm){toast('两次输入密码不一致');return;}
+  const send=resetSends.get(resetTarget());
+  if(send&&!send.until){toast('验证码正在发送，请稍候再提交');return;}
   const version=resetInputVersion;
   const current=()=>version===resetInputVersion&&$('#reset-name').value.trim()===name&&
     $('#reset-code').value.trim()===code&&$('#reset-pass').value===pass&&$('#reset-pass-confirm').value===confirm;
@@ -5081,6 +5111,7 @@ $('#btn-reset-submit').onclick=async()=>{
     }
     if(!r.ok)throw new Error(r.error||'密码修改失败');
     const same=current(),prefix=same?'':'上一次请求已完成。';
+    if(same)resetSends.delete(resetTarget());
     if(same)resetPanel(false);
     // The password is already changed even when auto-login failed. Report the
     // real state instead of a misleading failure so the user does not retry
@@ -5090,9 +5121,10 @@ $('#btn-reset-submit').onclick=async()=>{
   }catch(e){await loginFailed(e,'密码修改',current());}finally{b.disabled=false;b.textContent='修改密码';}
 };
 $('#btn-pwd-resend').onclick=async()=>{
-  const context=passwordContext(),name=context.payload.login_name;
+  const context=passwordContext(true),name=context.payload.login_name;
   if(!name){toast('请填账号');return;}
   const b=$('#btn-pwd-resend');
+  if(b.disabled)return;
   b.disabled=true;b.textContent='发送中…';
   try{
     const payload=authPayload({login_name:name,code_purpose:'password_login'});
@@ -5453,7 +5485,7 @@ function reconcileDownloads(tasks,started){
     const active=pendingDownloads.get(item.book);
     if(active&&active.id===item.id)continue;
     unconfirmedDownloads.delete(key);
-    if(item.onAccepted)item.onAccepted();
+    if(item.onAccepted)item.onAccepted(tasks.find(task=>task.request_id===item.id));
     toast('已找到书号 '+item.book+' 的原下载任务，请查看任务列表');
   }
   for(const [book,pending] of started){
@@ -5461,7 +5493,7 @@ function reconcileDownloads(tasks,started){
     if(receipts.get(pending.id)===book){
       pendingDownloads.delete(book);
       unconfirmedDownloads.delete(pending.key);
-      if(pending.onAccepted)pending.onAccepted();
+      if(pending.onAccepted)pending.onAccepted(tasks.find(task=>task.request_id===pending.id));
       toast('已找到书号 '+book+' 的下载任务');
     }else if(Date.now()>=pending.checkUntil){
       pendingDownloads.delete(book);
@@ -5640,6 +5672,7 @@ function renderChapterSelection(data){
     selectedCost.textContent=unknownCount?'未知':chapMoney(amount)+' 币';
     downloadButton.disabled=checkedCount===0;
     downloadButton.textContent='开始下载';
+    showRecoveredSelection();
     $('#chap-select-all').textContent=total>0&&checkedCount===total?'取消全选':'全选';
   }
   function update(){
@@ -5738,8 +5771,33 @@ $('#chap-select-all').onclick=function(){
 function checkedChapterIds(){
   return Array.from($('#chap-list').querySelectorAll('input[data-chapter-id]:checked'),x=>x.dataset.chapterId);
 }
+// A delayed receipt may arrive before the reopened picker has loaded its rows.
+function showRecoveredSelection(tasks){
+  const button=$('#chap-modal-ok'),previous=button._recovered;
+  if(!previous)return;
+  if(previous.revision!==loginRevision){delete button._recovered;return;}
+  if(tasks){
+    const update=tasks.find(t=>t.task_id===previous.task.task_id);
+    if(!update||previous.task.status===update.status)return;
+    previous.task=update;
+  }
+  if(!_chapSelectionData||String(_chapModalBid)!==String(previous.bid)||
+     JSON.stringify(checkedChapterIds().sort())!==previous.ids)return;
+  const feedback=$('#chap-feedback');
+  if(previous.task.status==='done'){
+    feedback.textContent='上次选择的章节已下载完成，请在成品页查看。';
+    button._retrySelection={seq:_chapSeq,serial:$('#chap-list')._selectionSerial};
+    button.disabled=false;button.textContent='重新下载';
+  }else if(previous.task.status==='error'){
+    feedback.textContent='上次下载失败，请查看任务详情';
+    button.disabled=false;button.textContent='开始下载';
+  }else{
+    feedback.textContent='已找到原下载任务，请查看队列';
+    button.disabled=true;button.textContent='已提交';
+  }
+}
 $('#chap-modal-ok').onclick=async function(){
-  const bid=_chapModalBid,name=_chapModalName;
+  const bid=_chapModalBid,name=_chapModalName,revision=loginRevision;
   if(!_chapSelectionData||_chapSelectionData.login_revision!==loginRevision){
     closeChapModal();toast('登录已变化，请重新选择章节');return;
   }
@@ -5748,6 +5806,10 @@ $('#chap-modal-ok').onclick=async function(){
   const unchanged=()=>seq===_chapSeq&&serial===$('#chap-list')._selectionSerial&&
     JSON.stringify(checkedChapterIds())===JSON.stringify(chapterIds);
   const feedback=$('#chap-feedback');
+  const retry=$('#chap-modal-ok')._retrySelection;
+  if(retry&&retry.seq===seq&&retry.serial===serial){
+    if(!await confirmDialog({title:'重新下载这些章节？',message:'上次选择已下载完成，确认再次提交相同章节？',okText:'重新下载',primary:true})||!unchanged())return;
+  }
   feedback.textContent='';
   const report=message=>{if(unchanged())feedback.textContent=message;else toast(message);};
   if(!chapterIds.length||chapterIds.some(id=>!id)||new Set(chapterIds).size!==chapterIds.length){
@@ -5757,7 +5819,14 @@ $('#chap-modal-ok').onclick=async function(){
   const button=$('#chap-modal-ok');
   button.disabled=true;button.textContent='提交中…';
   try{
-    await onlineDownload(bid,'',name,chapterIds,()=>{if(unchanged())closeChapModal();},report);
+    delete button._retrySelection;
+    delete button._recovered;
+    await onlineDownload(bid,'',name,chapterIds,task=>{
+      if(unchanged()){closeChapModal();return;}
+      if(!task||loginRevision!==revision)return;
+      button._recovered={bid,revision,ids:JSON.stringify(chapterIds.slice().sort()),task};
+      showRecoveredSelection();
+    },report);
   }finally{
     if(seq===_chapSeq){
       button.disabled=checkedChapterIds().length===0;button.textContent='开始下载';
@@ -5866,6 +5935,7 @@ async function onlinePoll(){
       updateDlFab(tasks);
       handleDownloadVerification(tasks);
       const checking=reconcileDownloads(tasks,started);
+      if($('#chap-modal-ok')._recovered)showRecoveredSelection(tasks);
       const finished=tasks.filter(t=>t.status==='done'||t.status==='error');
       if(finished.length&&logTaskOnce(finished))renderDlLog();
       if(Number.isFinite(data.task_revision))onlineTaskRevision=data.task_revision;
@@ -5913,6 +5983,7 @@ function ensurePanelLottie(p){
 }
 function renderDlSheet(tasks, spd){
   const body=$('#dl-sheet-body'); if(!body) return;
+  body._finishedIds=[];
   if(!tasks.length){
     body.innerHTML='<div class="dl-empty">暂无下载任务</div>';
     for(const k in _dlPanels){const q=_dlPanels[k];if(q.lot){try{q.lot.destroy()}catch(e){}}delete _dlPanels[k];}
@@ -5969,6 +6040,7 @@ function renderDlSheet(tasks, spd){
     }
     if(!finished) p.bounced=false;
   });
+  body._finishedIds=tasks.filter(t=>t.status==='done'||t.status==='error').map(t=>t.task_id).filter(Boolean);
   for(const k in _dlPanels){ if(!seen[k]){ const q=_dlPanels[k];
     if(q.lot){try{q.lot.destroy()}catch(e){}}
     if(q.el&&q.el.parentNode) q.el.parentNode.removeChild(q.el); delete _dlPanels[k]; } }
@@ -6095,7 +6167,8 @@ function logTaskOnce(tasks){
       if(seen.has(key)||cleared.has(key))continue;
       seen.add(key);
       if(_loggedTaskKeys.has(key)&&!existing.has(key))continue;
-      newest.push(existing.get(key)||{key,t:Date.now(),bid:String(p.book_id||''),
+      const timestamp=Number(p.finished_at||p.ts);
+      newest.push(existing.get(key)||{key,t:Number.isFinite(timestamp)&&timestamp>0?Math.round(timestamp*1000):Date.now(),bid:String(p.book_id||''),
         name:p.name||'',msg:p.message||'',err:!!p.error||p.status==='error'});
     }
     if(newest.length){
@@ -6162,7 +6235,10 @@ document.addEventListener('click', async (e)=>{
   if(t.closest('#dl-fab')){ const sh=$('#dl-sheet'); if(sh&&sh.classList.contains('show')) closeDlSheet(); else openDlSheet(); return; }
   if(t.closest('#dl-sheet-close')){ closeDlSheet(); return; }
   if(t.closest('#dl-sheet-clear')){
-    try{await authApi('/api/online/tasks/clear',{method:'POST'});}
+    const ids=$('#dl-sheet-body')._finishedIds||[];
+    if(!ids.length){toast('当前没有可清除的任务');return;}
+    try{await authApi('/api/online/tasks/clear',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({task_ids:ids})});}
     catch(error){toast('清除结果未确认，请核对任务列表');}
     refreshTasksOnce();return;
   }
@@ -6188,7 +6264,7 @@ else syncPageActivity();
     <div class="dl-sheet-head">
       <span class="dl-sheet-title">下载任务</span>
       <div class="dl-sheet-actions">
-        <button id="dl-sheet-clear" class="dl-sheet-btn">清除已完成</button>
+        <button id="dl-sheet-clear" class="dl-sheet-btn">清除已结束任务（含失败）</button>
         <button id="dl-sheet-close" class="dl-sheet-btn x" aria-label="关闭">✕</button>
       </div>
     </div>
@@ -6452,12 +6528,13 @@ select.addEventListener('focus',load);select.addEventListener('pointerdown',load
     var number=Number(m[1])*10000+Number(m[2])*100+Number(m[3]);
     return number<=2100000000?number:0;
   }
-  function hasInstallPackage(release,requireMatchingName=false){
+  function hasInstallPackage(release,requireMatchingName=false,abis=[]){
     const tag=String(release.tag_name||release.name||'').replace(/^v/,'');
     return Array.isArray(release.assets)&&release.assets.some(asset=>{
       if(!asset||asset.state!=='uploaded'||!(asset.size>0)||typeof asset.name!=='string'||!/\.apk$/i.test(asset.name)||
          !/^https:\/\//i.test(asset.browser_download_url||''))return false;
       const known=asset.name.match(/^CwmSync-v?(.+)-(?:arm64-v8a|universal)\.apk$/i);
+      if(known&&abis.length&&/-arm64-v8a\.apk$/i.test(asset.name)&&!abis.includes('arm64-v8a'))return false;
       return known?known[1]===tag:!requireMatchingName;
     });
   }
@@ -6492,7 +6569,13 @@ select.addEventListener('focus',load);select.addEventListener('pointerdown',load
           }
           latest={url:url,tag:tag,checked:Date.now()};
           const label=bar.querySelector('.u-avail');
-          if(label)label.textContent=hasInstallPackage(j,true)?'发现新版本':'请核对 APK 版本';
+          let abis=[];
+          try{
+            const profile=JSON.parse(window.CwmAndroid.getDeviceProfile());
+            abis=String(profile.supported_abis||'').split(',').map(name=>name.trim()).filter(Boolean);
+          }catch(e){}
+          if(label)label.textContent=!hasInstallPackage(j,false,abis)?'新版仅支持 ARM64':
+            hasInstallPackage(j,true,abis)?'发现新版本':'请核对 APK 版本';
           setState('available');
         }
         else{setState('latest');timer=setTimeout(function(){if(state==='latest')setState('idle')},2600);}
@@ -6603,6 +6686,8 @@ window.cwmDismissTopOverlay=function(){
     if(sheet&&sheet.classList.contains('show')){var d=document.getElementById('dl-sheet-close');if(d){d.click();return true;}}
     var chap=document.getElementById('chap-modal');
     if(chap&&chap.classList.contains('show')&&typeof window.closeChapModal==='function'){window.closeChapModal();return true;}
+    var menu=document.getElementById('export-options-menu');
+    if(menu&&menu.classList.contains('open')){setExportOptionsOpen(false);return true;}
     var settings=document.getElementById('settings-overlay');
     if(settings&&settings.classList.contains('open')){if(window.cwmCloseSettings)window.cwmCloseSettings();return true;}
   }catch(e){}
@@ -6903,7 +6988,7 @@ window.cwmDismissTopOverlay=function(){
 <script>
 /* ===== 浮层状态同步给原生（返回键用）——cwm 同款：推状态，不靠 evaluateJavascript 返回值 ===== */
 (function(){
-  var IDS=[['firstrun-overlay','open'],['settings-overlay','open'],['cover-viewer','show'],['chap-modal','show'],['dl-sheet','show'],['accent-picker-overlay','open'],['cfm-mask','show']];
+  var IDS=[['export-options-menu','open'],['firstrun-overlay','open'],['settings-overlay','open'],['cover-viewer','show'],['chap-modal','show'],['dl-sheet','show'],['accent-picker-overlay','open'],['cfm-mask','show']];
   var last=null;
   function sync(){
     var any=false;

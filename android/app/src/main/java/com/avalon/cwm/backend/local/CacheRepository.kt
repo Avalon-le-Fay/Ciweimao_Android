@@ -89,9 +89,10 @@ class CacheRepository(private val paths: RuntimePaths) {
     fun probeSplit(databasePath: String, booksPath: String, keysPath: String): CacheSource =
         probe(normalise(databasePath), normalise(booksPath), normalise(keysPath), "split")
 
-    fun importCombined(rawPath: String): JSONObject {
+    @JvmOverloads
+    fun importCombined(rawPath: String, expectedResolved: JSONObject? = null): JSONObject {
         val source = probeCombined(rawPath)
-        return importResolved(source, combinedSourceFile, normalise(rawPath), "combined")
+        return importResolved(source, combinedSourceFile, normalise(rawPath), "combined", expectedResolved = expectedResolved)
     }
 
     @JvmOverloads
@@ -243,6 +244,7 @@ class CacheRepository(private val paths: RuntimePaths) {
         val mode: String,
         val source: WritableCacheSource?,
         val sourceIds: List<String>,
+        val readPaths: JSONObject?,
         val local: List<LocalBookSummary>,
         val library: List<LibraryBookSummary>,
     ) {
@@ -295,7 +297,8 @@ class CacheRepository(private val paths: RuntimePaths) {
         addCandidates(keysPath, keyNames)
         val bound = JsonFiles.readObject(boundSourceFile)
         for (name in listOf("books", "keys")) {
-            (bound?.opt(name) as? String)?.takeIf(String::isNotBlank)?.let { roots += File(it) }
+            val path = bound?.opt(name) ?: bound?.optJSONObject("read_paths")?.opt(name)
+            (path as? String)?.takeIf(String::isNotBlank)?.let { roots += File(it) }
         }
         val target = destination.canonicalFile
         val attachments = listOf("逐章目录", "图片").map { File(target, it).canonicalFile }
@@ -327,7 +330,9 @@ class CacheRepository(private val paths: RuntimePaths) {
 
     internal fun snapshot(): Snapshot = importLock.withLock {
         val source = sourceListing()
-        Snapshot(revision(source), sourceMode(), source?.source, source?.bookIds.orEmpty(), scanLocalBooks(), scanLibrary())
+        val readPaths = if (source == null) JsonFiles.readObject(boundSourceFile)?.optJSONObject("read_paths") else null
+        Snapshot(revision(source), sourceMode(), source?.source, source?.bookIds.orEmpty(),
+            readPaths, scanLocalBooks(), scanLibrary())
     }
 
     internal fun <T> withRevision(expectedRevision: String, action: () -> T): T = importLock.withLock {
@@ -674,6 +679,13 @@ class CacheRepository(private val paths: RuntimePaths) {
         // Only a successful explicit ordinary import confers write permission.
         // Refresh can retain an existing binding, but cannot create or redirect it.
         val savedBinding = if (refreshing) JsonFiles.readObject(boundSourceFile) else null
+        if (refreshing) {
+            // Read-only imports (including ambiguous parents) never confer deletion rights.
+            val readPaths = savedBinding?.optJSONObject("read_paths")
+                ?: savedBinding?.takeIf { it.opt("mode") == mode }
+            requireNotNull(readPaths) { "上次导入未记录实际路径，请重新检测并导入" }
+            verifyResolution(readPaths, resolved)
+        }
         val storedMode = if (refreshing) {
             refreshedSourceMode(mode, sourceModeFile.takeIf { it.isFile }?.readText())
         } else mode
@@ -730,6 +742,7 @@ class CacheRepository(private val paths: RuntimePaths) {
             chapterCount = checkCacheMerge(paths.data, incoming.data, incomingKeys, ::checkActive)
             val writable = binding?.takeIf { !refreshing || previouslyBound }
             val bound = writable?.resolved()?.put("mode", mode) ?: JSONObject()
+            if (mode == "combined" || mode == "split") bound.put("read_paths", resolved)
             if (writable != null) {
                 val records = CiweimaoDatabase.openReadOnly(incoming.database).use {
                     it.catalogueVersions(imported.keys, ::checkActive)
