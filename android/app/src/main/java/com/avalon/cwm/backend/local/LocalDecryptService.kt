@@ -153,13 +153,15 @@ class LocalDecryptService(
 
     internal fun resolveChapterText(
         file: File, current: String?, deferredCache: MutableMap<File, String>? = null,
+        resume: LocalResume? = null,
         onPlaceholder: () -> Unit = {},
     ): String {
         checkActive()
         val directory = requireNotNull(file.parentFile)
         val stamp = File(directory, ".${file.name}.sha256")
         fun digest(text: String) = FileTools.chapterDigest(directory.name, file.nameWithoutExtension, "", text)
-        val cached = FileTools.readCachedText(file)?.takeIf { FileTools.readCachedText(stamp) == digest(it) }
+        val cached = if (current == null && resume != null) resume.read(file.nameWithoutExtension)
+            else verifiedLocalText(file)
         // A present but unreadable revision must never silently use an earlier version.
         val candidate = current ?: cached ?: return ""
         val body = chapterBodyContent(candidate)
@@ -266,7 +268,7 @@ class LocalDecryptService(
         val total = book.divisions.sumOf { it.chapters.size }.coerceAtLeast(1)
         var done = 0
         var processed = 0
-        var reused = 0
+        val reusedIds = mutableSetOf<String>()
         var failed = 0
         var placeholders = 0
         val validDivisions = mutableListOf<Division>()
@@ -276,11 +278,13 @@ class LocalDecryptService(
         val deferredCache = linkedMapOf<File, String>()
         val cacheDigests = mutableMapOf<String, String>()
         BookPublication.write(
-            paths, stem, deferredCache = deferredCache, cacheDigests = cacheDigests, failures = { failed },
+            paths, stem, deferredCache = deferredCache, cacheDigests = cacheDigests, reusedIds = reusedIds,
+            failures = { failed },
             // Even chapters marked as never downloaded may exist in an earlier online export.
             unavailable = { total - processed - failed },
             epubResult = { epubResult }, checkActive = ::checkActive,
         ) { outputTemporary, epub, chapterOutput, images ->
+            val resume by lazy { LocalResume(paths, rawBookId, stem) }
             outputTemporary.bufferedWriter(Charsets.UTF_8).use { completeBook ->
                 book.divisions.forEach { division ->
                     val validChapters = mutableListOf<Chapter>()
@@ -305,7 +309,8 @@ class LocalDecryptService(
                             }.getOrDefault("")
                         } else if (encrypted == null) null else ""
                         var placeholder = false
-                        chapter.content = resolveChapterText(decrypted, current, deferredCache) { placeholder = true }
+                        chapter.content = resolveChapterText(decrypted, current, deferredCache,
+                            if (current == null) resume else null) { placeholder = true }
                         if (placeholder) {
                             placeholders++
                             return@chapterLoop
@@ -315,7 +320,7 @@ class LocalDecryptService(
                             return@chapterLoop
                         }
 
-                        if (current == null) reused += 1
+                        if (current == null) reusedIds += chapterId
                         cacheDigests[chapterId] = FileTools.chapterDigest(bookId.toString(), chapterId, "", chapter.content)
                         // 成品排版：段首两个全角空格，段间空一行；缓存里仍是原始正文。
                         chapter.content = formatBodyParagraphs(chapter.content)
@@ -345,7 +350,7 @@ class LocalDecryptService(
             checkActive()
             epubResult = epubWriter.write(book, epub, images, imageCache, previousOutput = paths.output, checkActive = ::checkActive)
         }
-        return CompletedBook(book.name, processed, reused, failed, placeholders, checkNotNull(epubResult))
+        return CompletedBook(book.name, processed, reusedIds.size, failed, placeholders, checkNotNull(epubResult))
     }
 
     private fun Task.toJson(): JSONObject = JSONObject()

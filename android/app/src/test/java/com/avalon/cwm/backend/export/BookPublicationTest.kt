@@ -64,6 +64,7 @@ class BookPublicationTest {
             if (conflict == "part") File(paths.chapterOutput, "同名").listFiles()!!.first().appendText("额外正文")
             val old = File(paths.output, "同名.txt").readText()
             assertThrows(IllegalStateException::class.java) { publishLocal(paths, listOf(1, 2)) }
+            assertThrows(IllegalStateException::class.java) { publishLocal(paths, listOf(1, 2, 3)) }
             assertEquals(old, File(paths.output, "同名.txt").readText())
         }
     }
@@ -310,5 +311,43 @@ class BookPublicationTest {
             release.countDown()
             pool.shutdownNow()
         }
+    }
+
+    @Test fun legacyLayoutMayChangeWithoutLosingSwappingOrMovingAnIllustration() {
+        val paths = RuntimePaths(temp.newFolder())
+        fun entries(body: String, asset: String, old: Boolean = false): Map<String, String> {
+            val name = if (old) "chapter_1" else "chapter_1_b10_c1"
+            return mapOf(
+                "OEBPS/content.opf" to "<dc:identifier>ciweimao_10_a</dc:identifier>",
+                "OEBPS/chapters/$name.xhtml" to "<body><h1>第一章</h1>$body</body>",
+                "OEBPS/images/page.png" to asset,
+            )
+        }
+        val image = """<img src="../images/page.png" alt="插图" />"""
+        val same = "<p>首段</p>$image<p>尾段</p>"
+        publishEntries(paths, "old", entries("　　首段\n　　$image\n　　尾段", "original", true))
+        for (attempt in listOf(entries(same, "different"), entries("$image<p>首段</p><p>尾段</p>", "original"),
+            entries("<p>首段</p>$image", "original"), entries("<p>首段</p><p>尾段</p>", "original"))) {
+            assertThrows(IllegalStateException::class.java) { publishEntries(paths, "loss", attempt) }
+        }
+        assertEquals("old", paths.output.resolve("示例.txt").readText())
+        publishEntries(paths, "new", entries(same, "original"))
+        assertEquals("new", paths.output.resolve("示例.txt").readText())
+    }
+
+    @Test fun legacyPureImageIndentationDoesNotChangeThePageIdentity() {
+        val paths = RuntimePaths(temp.newFolder())
+        val image = """<img src="../images/page.png" alt="插图" />"""
+        fun entries(suffix: String, indent: String, page: String) = mapOf(
+            "OEBPS/content.opf" to "<dc:identifier>ciweimao_10_a</dc:identifier>",
+            "OEBPS/chapters/chapter_1$suffix.xhtml" to "<body><h1>第一章</h1>$indent$image</body>",
+            "OEBPS/images/page.png" to page,
+        )
+        publishEntries(paths, "old", entries("", "　　", "original"))
+        assertThrows(IllegalStateException::class.java) {
+            publishEntries(paths, "new", entries("_b10_c1", "", "changed"))
+        }
+        publishEntries(paths, "new", entries("_b10_c1", "", "original"))
+        assertEquals("new", paths.output.resolve("示例.txt").readText())
     }
 }

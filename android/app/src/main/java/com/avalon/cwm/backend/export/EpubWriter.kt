@@ -5,7 +5,6 @@ import com.avalon.cwm.backend.core.Chapter
 import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.net.WebContentClient
-import com.avalon.cwm.backend.server.readImageBytes
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -213,14 +212,17 @@ class EpubWriter internal constructor(
     ): Map<String, ImageAsset> {
         if (urls.isEmpty()) return emptyMap()
         FileTools.ensureDirectory(spool)
-        val cached = readUrlMap(previous, previousOutput)
+        val cached = previous?.let { folder ->
+            val index = previousOutput?.let { EpubChapters.local(it, folder.name) }
+            IllustrationCache(folder, previousOutput, index?.takeIf { it.illustrationsKnown }?.illustrations)
+        }
         val assets = linkedMapOf<String, ImageAsset>()
         val pool = Executors.newFixedThreadPool(minOf(IMAGE_FETCH_THREADS, urls.size))
         try {
             // Bound both the pending futures and the retained byte arrays.
             for (batch in urls.chunked(IMAGE_FETCH_THREADS)) {
                 checkActive()
-                val tasks = batch.map { url -> Callable { fetchImage(url, previous, cached) } }
+                val tasks = batch.map { url -> Callable { fetchImage(url, cached) } }
                 for (future in pool.invokeAll(tasks)) {
                     val image = future.get() ?: continue
                     val id = "img_${assets.size}"
@@ -236,58 +238,9 @@ class EpubWriter internal constructor(
         return assets
     }
 
-    private data class CachedImage(val name: String, val expected: String?)
-
-    private fun readUrlMap(previous: File?, output: File?): Map<String, CachedImage> {
-        if (previous == null) return emptyMap()
-        val file = File(previous.parentFile, ".${previous.name}.urlmap.json")
-        val raw = FileTools.readCachedText(file) ?: return emptyMap()
-        val marker = output?.let { FileTools.publicationInfo(it, previous.name) }
-        if (marker != null && marker.exists()) {
-            val info = JsonFiles.readObject(marker) ?: return emptyMap()
-            if (info.has("urlmap_sha256") && info.opt("urlmap_sha256") != FileTools.sha256(raw)) return emptyMap()
-        }
-        val json = try { JSONObject(raw) } catch (_: org.json.JSONException) { return emptyMap() }
-        val index = output?.let { EpubChapters.local(it, previous.name) }
-        val numbered = Regex("""img_([0-9]+)\.[^.]+""")
-        return buildMap {
-            json.keys().forEach { key ->
-                val name = json.optString(key).trim()
-                if (name.isNotEmpty() && '/' !in name && '\\' !in name && name != "." && name != "..") {
-                    val expected = if (index?.illustrationsKnown == true) {
-                        val at = numbered.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
-                        index.illustrations.getOrNull(at) ?: return@forEach
-                    } else null
-                    put(key, CachedImage(name, expected))
-                }
-            }
-        }
-    }
-
-    private fun fetchImage(
-        url: String,
-        imageCache: File?,
-        cachedUrlMap: Map<String, CachedImage>,
-    ): FetchedImage? {
+    private fun fetchImage(url: String, cache: IllustrationCache?): FetchedImage? {
         if (url.isBlank()) return null
-        if (imageCache != null) {
-            val cached = cachedUrlMap[url]
-            if (cached != null) {
-                val cachedFile = File(imageCache, cached.name)
-                if (cachedFile.isFile && !FileTools.isSymbolicLink(cachedFile)) {
-                    val bytes = runCatching {
-                        cachedFile.inputStream().use { readImageBytes(it, cachedFile.length()) }
-                    }.getOrNull()
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val type = runCatching { FileTools.detectImage(bytes) }.getOrNull()
-                        if (type != null && (cached.expected == null ||
-                                cached.expected == "${bytes.size}:${CRC32().apply { update(bytes) }.value}")) {
-                            return FetchedImage(url, bytes, type)
-                        }
-                    }
-                }
-            }
-        }
+        cache?.read(url)?.let { return FetchedImage(url, it, FileTools.detectImage(it)) }
         val bytes = try {
             download(url)
         } catch (_: Exception) {
@@ -300,14 +253,6 @@ class EpubWriter internal constructor(
             return null
         }
         return FetchedImage(url, bytes, type)
-    }
-
-    private fun extractImageUrls(raw: String): List<String> {
-        if (!raw.contains("<img", ignoreCase = true) && !raw.contains("<Book")) {
-            return emptyList()
-        }
-        val document = parseChapterBody(raw)
-        return document.select("img").map { it.attr("src").trim() }.distinct()
     }
 
     private fun chapterBody(

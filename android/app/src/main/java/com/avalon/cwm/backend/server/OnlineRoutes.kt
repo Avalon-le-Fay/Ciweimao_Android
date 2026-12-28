@@ -9,6 +9,7 @@ import com.avalon.cwm.backend.online.CIWEIMAO_TRANSPORT_OKHTTP
 import com.avalon.cwm.backend.online.AccountLoginSessions
 import com.avalon.cwm.backend.online.PhoneSmsSessions
 import com.avalon.cwm.backend.online.PasswordChange
+import com.avalon.cwm.backend.online.ResetSendUnconfirmed
 import com.avalon.cwm.backend.online.CiweimaoAuth
 import com.avalon.cwm.backend.online.CiweimaoClient
 import com.avalon.cwm.backend.online.getToc
@@ -183,7 +184,6 @@ internal class OnlineRoutes(
         CiweimaoAuth.sendPasswordResetCode(
             loginName, authConfig(payload, appVersion(payload), device), runtime.accounts::requireCurrent,
         )
-        JSONObject().put("ok", true)
     }
 
     private fun passwordResetModify(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response = authResponse {
@@ -548,6 +548,8 @@ internal class OnlineRoutes(
 
     private fun authResponse(block: () -> JSONObject): NanoHTTPD.Response = try {
         HttpSupport.json(block())
+    } catch (error: ResetSendUnconfirmed) {
+        HttpSupport.error(stableOnlineError(error), extra = JSONObject().put("send_uncertain", true))
     } catch (error: Throwable) {
         HttpSupport.error(stableOnlineError(error))
     }

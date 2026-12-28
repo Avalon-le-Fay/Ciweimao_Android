@@ -2,6 +2,7 @@ package com.avalon.cwm.backend.local
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import com.avalon.cwm.backend.core.Book
 import com.avalon.cwm.backend.core.Chapter
 import com.avalon.cwm.backend.core.Division
@@ -12,6 +13,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
+
+// The platform's default corruption handler may delete a damaged database on
+// open. Keep it and its journals available for recovery from a verified backup.
+internal fun openCacheDatabase(file: File, mode: Int): SQLiteDatabase =
+    SQLiteDatabase.openDatabase(file.absolutePath, null, mode or SQLiteDatabase.NO_LOCALIZED_COLLATORS) { }
+
+internal fun Exception.isCorruptCacheDatabase(): Boolean =
+    this is SQLiteDatabaseCorruptException ||
+        message.orEmpty().contains("file is not a database", ignoreCase = true) ||
+        message.orEmpty().contains("database disk image is malformed", ignoreCase = true)
 
 data class DatabaseCacheDeleteResult(
     val chapterIds: Set<String>,
@@ -25,24 +36,12 @@ class CiweimaoDatabase private constructor(
     companion object {
         fun openReadOnly(file: File): CiweimaoDatabase {
             require(file.isFile) { "数据库不存在：${file.absolutePath}" }
-            return CiweimaoDatabase(
-                SQLiteDatabase.openDatabase(
-                    file.absolutePath,
-                    null,
-                    SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-                ),
-            )
+            return CiweimaoDatabase(openCacheDatabase(file, SQLiteDatabase.OPEN_READONLY))
         }
 
         fun openReadWrite(file: File): CiweimaoDatabase {
             require(file.isFile) { "数据库不存在：${file.absolutePath}" }
-            return CiweimaoDatabase(
-                SQLiteDatabase.openDatabase(
-                    file.absolutePath,
-                    null,
-                    SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-                ),
-            )
+            return CiweimaoDatabase(openCacheDatabase(file, SQLiteDatabase.OPEN_READWRITE))
         }
     }
 
@@ -70,6 +69,14 @@ class CiweimaoDatabase private constructor(
         book.divisions += database.readCatalogue(bookId.toString())
         return book
     }
+
+    internal fun hasBookRecords(id: String): Boolean =
+        listOf("shelf_book_info", "book_info", "catalog1", "division", "chapter_info").any { table ->
+            tableHasColumns(table, "book_id") &&
+                database.rawQuery("SELECT 1 FROM $table WHERE book_id = ? LIMIT 1", arrayOf(id)).use {
+                    it.moveToFirst()
+                }
+        }
 
     internal fun catalogueVersions(ids: Set<String>, checkActive: () -> Unit): Map<String, String> =
         database.cacheRecordVersions(ids, checkActive)
@@ -377,48 +384,42 @@ private fun SQLiteDatabase.readCatalogue(bookId: String, checkActive: () -> Unit
 internal fun List<Division>.chapterIds(): Set<String> =
     flatMapTo(mutableSetOf()) { division -> division.chapters.map { it.id.toString() } }
 
-internal fun SQLiteDatabase.checkReplacement(paths: RuntimePaths, incoming: File, checkActive: () -> Unit) {
+internal fun SQLiteDatabase.checkReplacement(
+    paths: RuntimePaths, incoming: File, checkActive: () -> Unit, backupDamaged: (() -> Unit)?,
+) {
     val next = catalogueSupport(::tableColumns)
-    val previous = paths.database.takeIf { it.isFile && it.length() > 0L }?.let {
-        SQLiteDatabase.openDatabase(it.absolutePath, null,
-            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
+    if (paths.database.hasCacheContent()) {
+        val previous = try {
+            openCacheDatabase(paths.database, SQLiteDatabase.OPEN_READONLY).use {
+                catalogueSupport(it::tableColumns)
+            }
+        } catch (error: Exception) {
+            if (!error.isCorruptCacheDatabase()) throw error
+            check(backupDamaged != null && next.shelf && next.export) {
+                "内部数据库已损坏，请手动导入包含书架和完整卷章目录的备份，原库将单独保存"
+            }
+            backupDamaged()
+            null
+        }
+        previous?.requireReplacement(next)
     }
-    try {
-        val supported = previous?.let { catalogueSupport(it::tableColumns) }
-        supported?.requireReplacement(next)
-        // Include the first import and books retained through an incremental merge.
-        val ids = (paths.data.checkedChildren() + incoming.checkedChildren())
-            .filter { it.isDirectory && it.name.all(Char::isDigit) }.map { it.name }.toSet()
-        val resumeDirectories = mutableMapOf<String, MutableList<File>>()
-        // A book can still rely on local resume text when the source folder is empty.
-        for (stem in paths.textCache.checkedChildren()) {
-            checkActive()
-            if (!stem.isDirectory || FileTools.isSymbolicLink(stem)) continue
-            for (book in stem.checkedChildren()) {
-                if (book.name in ids && book.isDirectory && !FileTools.isSymbolicLink(book)) {
-                    resumeDirectories.getOrPut(book.name) { mutableListOf() }.add(book)
-                }
+    // Include the first import and books retained through an incremental merge.
+    val ids = (paths.data.checkedChildren() + incoming.checkedChildren())
+        .filter { it.isDirectory && it.name.all(Char::isDigit) }.map { it.name }.toSet()
+    val resumeDirectories = localResumeDirectories(paths, ids, checkActive)
+    for (id in ids) {
+        checkActive()
+        val cached = indexChapterFiles(File(paths.data, id)).keys.toMutableSet()
+        val added = indexChapterFiles(File(incoming, id)).keys
+        if (cached.isEmpty() && added.isEmpty() && id !in resumeDirectories) continue
+        val current = if (next.export) readCatalogue(id, checkActive).chapterIds() else emptySet()
+        for (book in resumeDirectories[id].orEmpty()) {
+            for (file in book.checkedChildren()) {
+                checkActive()
+                val chapter = chapterFileId(file.name) ?: continue
+                if (chapter !in current && chapter !in cached && file.isVerifiedResume()) cached += chapter
             }
         }
-        for (id in ids) {
-            checkActive()
-            val cached = indexChapterFiles(File(paths.data, id)).keys.toMutableSet()
-            val added = indexChapterFiles(File(incoming, id)).keys
-            if (cached.isEmpty() && added.isEmpty() && id !in resumeDirectories) continue
-            val current = if (next.export) readCatalogue(id, checkActive).chapterIds() else emptySet()
-            for (book in resumeDirectories[id].orEmpty()) {
-                for (name in checkNotNull(book.list()) { "无法读取本地续传目录" }) {
-                    checkActive()
-                    val chapter = chapterFileId(name) ?: continue
-                    if (chapter in current || chapter in cached || name != "$chapter.txt") continue
-                    val stamp = FileTools.readCachedText(File(book, ".$name.sha256")) ?: continue
-                    val text = FileTools.readCachedText(File(book, name)) ?: continue
-                    if (stamp == FileTools.chapterDigest(id, chapter, "", text)) cached += chapter
-                }
-            }
-            requireRetainedCatalogue(id, added, current, cached)
-        }
-    } finally {
-        previous?.close()
+        requireRetainedCatalogue(id, added, current, cached)
     }
 }

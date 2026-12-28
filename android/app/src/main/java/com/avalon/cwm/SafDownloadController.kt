@@ -8,6 +8,8 @@ import com.avalon.cwm.backend.core.FileTools
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -27,6 +29,42 @@ internal fun archiveRequest(names: List<String>, options: JSONObject): JSONObjec
             .put("chapters", options.optBoolean("chapters"))
             .put("images", options.optBoolean("images")))
         .put("expected_versions", options.getJSONObject("expected_versions"))
+
+private fun readResponse(connection: HttpURLConnection): String {
+    val stream = if (connection.responseCode in 200..299) {
+        connection.inputStream
+    } else {
+        connection.errorStream ?: connection.inputStream
+    }
+    return stream.use { it.readBytes().toString(Charsets.UTF_8) }
+}
+
+// Some providers can create documents but cannot delete them after a failed
+// preflight. Only hand a confirmed, nonempty response to the document writer.
+internal fun <T> withDownloadResponse(
+    connection: HttpURLConnection, requestedName: String, save: (InputStream, Long?) -> T,
+): T {
+    try {
+        connection.setRequestProperty("Accept-Encoding", "identity")
+        val status = connection.responseCode
+        if (status == 409 || status == 404) {
+            val message = runCatching { JSONObject(readResponse(connection)).getString("error") }
+                .getOrDefault("成品已变化或不存在，请重新选择")
+            error("$requestedName：$message")
+        }
+        check(status == 200) { "下载请求失败：HTTP $status" }
+        val expected = connection.getHeaderField("Content-Length")?.toLongOrNull()
+        check(expected == null || expected > 0) { "下载内容为空，请重试" }
+        return connection.inputStream.buffered().use { input ->
+            input.mark(1)
+            check(input.read() != -1) { "下载内容为空，请重试" }
+            input.reset()
+            save(input, expected)
+        }
+    } finally {
+        connection.disconnect()
+    }
+}
 
 class SafDownloadController(
     context: Context,
@@ -231,24 +269,7 @@ class SafDownloadController(
         val (type, bytes) = cover
         val safeBase = FileTools.sanitizeName(requestedName)
             .ifBlank { "封面" }
-        val targetName = uniqueName(tree, "$safeBase.${type.extension}", existingNames)
-        val target = tree.createFile(type.mime, targetName)
-            ?: error("无法在所选目录创建文件")
-        try {
-            appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
-                output.write(bytes)
-                output.flush()
-            } ?: error("无法写入所选目录")
-        } catch (error: Throwable) {
-            if (!runCatching { target.delete() }.getOrDefault(false)) {
-                val actual = runCatching { target.name }.getOrNull() ?: targetName
-                throw IllegalStateException("可能残留不完整文件「$actual」，请核对后删除。\n" + error.message, error)
-            }
-            throw error
-        }
-        val finalName = target.name ?: targetName
-        existingNames?.add(finalName)
-        return finalName
+        return saveFile(tree, existingNames, "$safeBase.${type.extension}", type.mime) { it.write(bytes) }
     }
 
     private fun saveUrl(
@@ -260,33 +281,30 @@ class SafDownloadController(
     ): String {
         val safeName = requestedName.replace('/', ' ').replace(92.toChar(), ' ').trim()
             .ifBlank { "download" }
-        val targetName = uniqueName(tree, safeName, existingNames)
+        val connection = open(relativeUrl, "GET")
+        return withDownloadResponse(connection, requestedName) { input, expected ->
+            saveFile(tree, existingNames, safeName, mimeType) { output ->
+                val copied = input.copyTo(output, bufferSize = STREAM_BUFFER_SIZE)
+                check(expected == null || copied == expected) { "下载内容不完整，请重试" }
+            }
+        }
+    }
+
+    private fun saveFile(
+        tree: DocumentFile,
+        existingNames: MutableSet<String>?,
+        requestedName: String,
+        mimeType: String,
+        write: (OutputStream) -> Unit,
+    ): String {
+        val targetName = uniqueName(tree, requestedName, existingNames)
         val target = tree.createFile(mimeType, targetName)
             ?: error("无法在所选目录创建文件")
         try {
-            val connection = open(relativeUrl, "GET")
-            try {
-                connection.setRequestProperty("Accept-Encoding", "identity")
-                if (connection.responseCode == 409 || connection.responseCode == 404) {
-                    val message = runCatching { JSONObject(readResponse(connection)).getString("error") }
-                        .getOrDefault("成品已变化或不存在，请重新选择")
-                    error("$requestedName：$message")
-                }
-                if (connection.responseCode != 200) {
-                    error("下载请求失败：HTTP ${connection.responseCode}")
-                }
-                val expected = connection.getHeaderField("Content-Length")?.toLongOrNull()
-                appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
-                    val copied = connection.inputStream.use { input -> input.copyTo(output, bufferSize = STREAM_BUFFER_SIZE) }
-                    check(expected == null || copied == expected) { "下载内容不完整，请重试" }
-                    output.flush()
-                } ?: error("无法写入所选目录")
-            } finally {
-                connection.disconnect()
-            }
-            val finalName = target.name ?: targetName
-            existingNames?.add(finalName)
-            return finalName
+            appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
+                write(output)
+                output.flush()
+            } ?: error("无法写入所选目录")
         } catch (error: Throwable) {
             if (!runCatching { target.delete() }.getOrDefault(false)) {
                 val actual = runCatching { target.name }.getOrNull() ?: targetName
@@ -294,6 +312,9 @@ class SafDownloadController(
             }
             throw error
         }
+        val finalName = runCatching { target.name }.getOrNull() ?: targetName
+        existingNames?.add(finalName)
+        return finalName
     }
 
     private fun uniqueName(
@@ -336,15 +357,6 @@ class SafDownloadController(
             instanceFollowRedirects = false
             setRequestProperty("X-CWM-Native-Token", nativeToken)
         }
-    }
-
-    private fun readResponse(connection: HttpURLConnection): String {
-        val stream = if (connection.responseCode in 200..299) {
-            connection.inputStream
-        } else {
-            connection.errorStream ?: connection.inputStream
-        }
-        return stream.use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
     private fun confirmPrepared(preparedUrl: String) {

@@ -10,6 +10,8 @@ import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.export.EpubWriter
 import com.avalon.cwm.backend.export.EpubChapters
+import com.avalon.cwm.backend.export.ChapterRevisions
+import com.avalon.cwm.backend.export.extractImageUrls
 import com.avalon.cwm.backend.export.chapterBodyContent
 import com.avalon.cwm.backend.net.WebContentClient
 import org.json.JSONObject
@@ -70,8 +72,9 @@ class OnlineBookDownloader(
 
         val cachedIds = if (request.resume) {
             val published = resumeIndex(outputSafeName)
+            val revisions = ChapterRevisions.load(paths, request.bookId)
             selected.asSequence().filter { !it.pending && it.access != ChapterAccess.LOCKED }
-                .filter { reusableChapter(cacheDirectory, it, published) != null }
+                .filter { reusableChapter(cacheDirectory, it, published, revisions) != null }
                 .map { it.chapterId }.toSet()
         } else {
             emptySet()
@@ -268,13 +271,26 @@ class OnlineBookDownloader(
         var epubResult: EpubWriter.Result? = null
         val deferredCache = linkedMapOf<File, String>()
         val cacheDigests = mutableMapOf<String, String>()
+        val reusedIds = mutableSetOf<String>()
+        val freshImages = fetched.values.filter { result ->
+            result.status == "ok" && !result.content.isNullOrBlank() &&
+                result.content.contains("<img", ignoreCase = true) && chapterBodyContent(result.content).text.isEmpty()
+        }.map { it.chapter.chapterId }
+        // The old pair stays readable until publication. A failed update must
+        // still force a fresh chapter request on the next attempt.
+        if (freshImages.isNotEmpty()) synchronized(RuntimePublication) {
+            checkActive()
+            ChapterRevisions.load(paths, book.id.toString()).invalidateImages(freshImages)
+        }
         BookPublication.write(
-            paths, outputSafeName, deferredCache = deferredCache, cacheDigests = cacheDigests, online = true, failures = { failed }, unavailable = { locked + pending },
+            paths, outputSafeName, deferredCache = deferredCache, cacheDigests = cacheDigests,
+            online = true, reusedIds = reusedIds, failures = { failed }, unavailable = { locked + pending },
             epubResult = { epubResult },
             selectionIds = selectionIds,
             checkActive = checkActive,
         ) { completeTemporary, epub, chapterOutput, images ->
             val published = if (resumed > 0) resumeIndex(outputSafeName) else null
+            val revisions = if (resumed > 0) ChapterRevisions.load(paths, book.id.toString()) else null
             completeTemporary.bufferedWriter(Charsets.UTF_8).use { writer ->
                 // 卷名只在“真正写出本章”时落一行，避免某卷开头几章都未购买 /
                 // 未审核时留下一段只有卷名、没有正文的空壳。
@@ -287,7 +303,7 @@ class OnlineBookDownloader(
                 }
                 ordered.forEach { orderedChapter ->
                     checkActive()
-                    val loaded = loadChapter(orderedChapter, fetched, cacheDirectory, published)
+                    val loaded = loadChapter(orderedChapter, fetched, cacheDirectory, published, revisions)
                     if (loaded == null) {
                         when (fetched[orderedChapter.chapterId]?.status ?: "error") {
                             "locked" -> locked += 1
@@ -327,6 +343,7 @@ class OnlineBookDownloader(
                     }
 
                     val (title, content) = loaded
+                    if (fetched[orderedChapter.chapterId]?.status == "skip") reusedIds += orderedChapter.chapterId
                     cacheDigests[orderedChapter.chapterId] =
                         FileTools.chapterDigest(cacheDirectory.name, orderedChapter.chapterId, title, content)
                     if (fetched[orderedChapter.chapterId]?.status == "ok" && chapterBodyContent(content).text.isEmpty()) {
@@ -393,6 +410,7 @@ class OnlineBookDownloader(
         fetched: Map<String, ChapterFetchResult>,
         cacheDirectory: File,
         published: EpubChapters?,
+        revisions: ChapterRevisions?,
     ): Pair<String, String>? {
         val fresh = fetched[chapter.chapterId]
         if (fresh?.status == "ok" && !fresh.content.isNullOrBlank() && unavailableBody(fresh.content) == null) {
@@ -400,24 +418,29 @@ class OnlineBookDownloader(
                 ?: chapter.fallbackTitle.ifBlank { chapter.chapterId }
             return title to fresh.content
         }
-        if (fresh?.status != "skip") return null
-        return reusableChapter(cacheDirectory, chapter, published)
+        if (fresh?.status != "skip" || revisions == null) return null
+        return reusableChapter(cacheDirectory, chapter, published, revisions)
     }
 }
 
 // A cache checksum proves the pair is intact. The publication record also
 // tells us whether a local import or a failed refresh has superseded it.
+@JvmOverloads
 internal fun reusableChapter(
     directory: File, chapter: OrderedOnlineChapter, published: EpubChapters?,
+    revisions: ChapterRevisions = ChapterRevisions.load(requireNotNull(directory.parentFile?.parentFile), directory.name),
 ): Pair<String, String>? {
     val id = chapter.chapterId
     val pair = readChapterCache(directory, id) ?: return null
     if (cleanChapterTitle(chapter.fallbackTitle) != cleanChapterTitle(pair.first)) return null
-    val illustrated = chapterBodyContent(pair.second).imageUrls.isNotEmpty()
-    if (illustrated && (published == null || "illustrations" in published.missingImages)) return null
-    if (illustrated || published != null && (!published.hasCompleteIds || id in published.ids)) {
+    val digest = FileTools.chapterDigest(directory.name, id, pair.first, pair.second)
+    if (!revisions.permits(id, "online", digest)) return null
+    // Include the author's note here. Body validation intentionally excludes it.
+    val urls = extractImageUrls(pair.second)
+    if (urls.isNotEmpty() || published != null && (!published.hasCompleteIds || id in published.ids)) {
         if (published?.cacheKind != "online" || published.bookId != directory.name ||
-            published.cacheDigests?.opt(id) != FileTools.chapterDigest(directory.name, id, pair.first, pair.second)) return null
+            published.cacheDigests?.opt(id) != digest) return null
+        if (urls.any { published.cachedImages?.read(it) == null }) return null
     }
     return pair
 }

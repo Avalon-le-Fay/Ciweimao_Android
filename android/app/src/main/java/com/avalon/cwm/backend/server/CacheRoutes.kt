@@ -102,8 +102,9 @@ internal class CacheRoutes(
         val mode = runtime.cache.sourceMode()
         if (mode.isBlank()) throw NoSavedSource()
         HttpSupport.requestJson(session).requireRefreshSource(mode, runtime.cache.refreshRevision())
-        val result = runtime.cache.refreshSaved(::rootImportAndMerge)
-            ?: throw NoSavedSource()
+        val result = runtime.cache.refreshSaved { db, books, keys ->
+            rootImportAndMerge(db, books, keys, refreshing = true)
+        } ?: throw NoSavedSource()
         runtime.bumpRevision()
         return HttpSupport.json(
             JSONObject()
@@ -125,6 +126,7 @@ internal class CacheRoutes(
         databasePath: String,
         booksPath: String,
         keysPath: String,
+        refreshing: Boolean = false,
     ): JSONObject {
         val staged = JSONObject(
             RootImportGateway.importForHttp(databasePath, booksPath, keysPath) { runtime.stopped },
@@ -143,6 +145,8 @@ internal class CacheRoutes(
                     .put("books_path", booksPath)
                     .put("keys_path", keysPath),
                 sourceMode = "root_split",
+                rootResolved = staged.getJSONObject("read_paths"),
+                refreshing = refreshing,
             )
         } finally {
             if (token.isNotBlank()) RootImportGateway.cleanup(token)

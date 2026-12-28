@@ -2,6 +2,7 @@ package com.avalon.cwm.backend.core
 
 import com.avalon.cwm.backend.export.BookPublication
 import com.avalon.cwm.backend.export.EpubChapters
+import com.avalon.cwm.backend.export.ChapterRevisions
 import com.avalon.cwm.backend.server.resolveDownload
 import com.avalon.cwm.backend.server.expectedAutoCleanup
 import com.avalon.cwm.backend.export.EpubWriter
@@ -165,6 +166,8 @@ class OutputSafetyTest {
         assertThrows(IllegalStateException::class.java) { BookPublication.checkSelection(paths, "同名", "200", ids) }
         outputs.deleteOutputs(listOf("同名.txt"))
         assertFalse(EpubChapters.index(paths.output, "同名").exists())
+        assertFalse(File(paths.output, "同名.txt").exists())
+        assertFalse(ChapterRevisions.load(paths, "100").permits("10", "online", "old"))
         writeBookWithChapterIds(paths, 200)
     }
 

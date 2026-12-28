@@ -7,6 +7,7 @@ import com.avalon.cwm.backend.core.RuntimePublication
 import com.avalon.cwm.backend.core.TEMPORARY_OUTPUT_DOWNLOAD
 import com.avalon.cwm.backend.local.CiweimaoDatabase
 import com.avalon.cwm.backend.export.EpubChapters
+import com.avalon.cwm.backend.export.ChapterRevisions
 import com.avalon.cwm.backend.export.BookPublication
 import com.avalon.cwm.backend.export.chapterBodyContent
 import org.json.JSONObject
@@ -431,6 +432,7 @@ class OutputRepository(
         val marker = JsonFiles.readObject(FileTools.publicationInfo(paths.output, stem))
         val sibling = File(paths.output, "$stem." + if (file.extension.equals("txt", true)) "epub" else "txt")
         if (!sibling.exists() && marker?.opt("generation") is String) {
+            (marker.opt("book_id") as? String)?.let { ChapterRevisions.preserveBeforeRemoval(paths, it) }
             JsonFiles.write(cleanupFile, JSONObject().put("stem", stem).put("cache_id", cacheId)
                 .put("generation", marker.getString("generation")))
         }
@@ -653,6 +655,7 @@ class OutputRepository(
                     exportChapters = options.chapters,
                     pictureSource = if (options.images) optionalSourceDirectory(stem, "images") else null,
                     coversChapter = receipt::coversChapter)
+                receipt.checkAttachmentPages(options)
                 group.forEach { receipt.checkTarget(it.file, File(destination, it.name)) }
                 receipts[stem] = receipt
             } catch (error: Exception) {

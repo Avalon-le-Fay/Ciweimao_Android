@@ -4,6 +4,8 @@ import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.JsonFiles
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser
 import java.io.File
 import java.security.MessageDigest
@@ -21,6 +23,8 @@ internal class EpubChapters(
     val illustrationsKnown: Boolean = false,
     val cacheKind: String? = null,
     val cacheDigests: JSONObject? = null,
+    val pageCounts: Map<String, Int> = emptyMap(),
+    val cachedImages: IllustrationCache? = null,
 ) {
     val hasCompleteIds: Boolean get() = bookId != null && count > 0 && ids.size == count
 
@@ -28,11 +32,17 @@ internal class EpubChapters(
         .put("book_id", bookId ?: JSONObject.NULL)
         .put("missing_illustrations", "illustrations" in missingImages)
         .put("illustrations", JSONArray(illustrations))
+        .put("image_counts", JSONObject(pageCounts))
         .put("ids", JSONArray(ids)).put("count", count)
 
     fun checkReplacement(next: EpubChapters?) {
         checkNotNull(next) { "无法核对新成品的章节，已保留原成品" }
         checkReplacement(next.bookId, next.ids, next.count)
+        for ((id, pages) in pageCounts) {
+            check((next.pageCounts[id] ?: 0) >= pages) {
+                "章节 $id 插图不完整，已保留原成品，请稍后重试"
+            }
+        }
     }
 
     fun checkReplacement(nextBook: String?, nextIds: Set<String>, nextCount: Int = nextIds.size) {
@@ -57,7 +67,7 @@ internal class EpubChapters(
 
     // Editions before 2.1.7 lack chapter IDs. Compare the rendered body
     // (including the heading), preserving multiplicity and order on append.
-    fun coversLegacy(previous: File, replacement: File): Boolean {
+    fun coversLegacy(previous: File, replacement: File, verifiedParts: Boolean = false): Boolean {
         if (!previous.isFile || FileTools.isSymbolicLink(previous)) return false
         fun bodies(file: File): List<String> = ZipFile(file).use { zip ->
             zip.entries().asSequence().mapNotNull { entry ->
@@ -67,13 +77,39 @@ internal class EpubChapters(
                 val body = html.substringAfter("<body>", "").substringBefore("</body>", "")
                 if (body.endsWith("</h1><p>本章节内容未审核通过</p>")) return@mapNotNull null
                 check(body.isNotBlank()) { "无法核对旧版章节内容，请保留原件并另存" }
-                FileTools.sha256(body)
+                legacyFingerprint(body, zip, file == previous && verifiedParts)
             }.toList()
         }
         val old = bodies(previous)
         if (old.size != count) return false
         val updated = bodies(replacement).iterator()
         return old.all { expected -> updated.asSequence().any { it == expected } }
+    }
+
+    // 2.1.6 did not wrap the text around an illustration in paragraphs.
+    // Compare the heading separately and keep each image in its reading position.
+    // Only verified original chapter files justify interpreting escaped inline
+    // formatting and the extra layer of entity escaping in older text-only pages.
+    private fun legacyFingerprint(html: String, zip: ZipFile, verifiedParts: Boolean): String {
+        val body = Jsoup.parseBodyFragment(html).body()
+        val title = body.selectFirst("h1") ?: return FileTools.sha256(html)
+        val heading = title.text()
+        title.remove()
+        val images = body.select("img")
+        for (image in images) {
+            val path = image.attr("src").removePrefix("../")
+            val asset = checkNotNull(zip.getEntry("OEBPS/$path") ?: zip.getEntry("EPUB/$path")) {
+                "无法核对旧版 EPUB 插图，请保留原件并另存"
+            }
+            // Jsoup trims control characters at text boundaries. Keep the
+            // delimiters inside brackets even for a page containing only an image.
+            image.replaceWith(TextNode(" [\u0000${asset.size}:${asset.crc}\u0000] "))
+        }
+        var text = body.text()
+        if (verifiedParts && images.isEmpty()) {
+            text = Parser.unescapeEntities(legacyInline.replace(text, ""), false)
+        }
+        return FileTools.sha256("$heading\u0000" + whitespace.replace(text, " ").trim())
     }
 
     private fun localBodies(epub: File): Map<String, Pair<String, String>>? {
@@ -169,11 +205,26 @@ internal class EpubChapters(
             val missing = if (value.optBoolean("missing_illustrations")) setOf("illustrations") else emptySet()
             val images = if (value.has("illustrations")) value.getJSONArray("illustrations") else JSONArray()
             val illustrations = List(images.length()) { images.getString(it) }
+            val pages = if (value.has("image_counts")) {
+                val stored = value.getJSONObject("image_counts")
+                stored.keys().asSequence().associateWith { key ->
+                    val n = stored.opt(key)
+                    check(key in ids && n is Int && n > 0) { error }
+                    n
+                }
+            } else if (illustrations.isNotEmpty() && epub.isFile) {
+                read(epub)?.pageCounts.orEmpty()
+            } else emptyMap()
+            val imageCache = IllustrationCache(File(output.parentFile, "cache/images/$stem"), output,
+                illustrations.takeIf { value.has("illustrations") })
             return EpubChapters(id as? String, ids, count, missing, illustrations, value.has("illustrations"),
-                value.opt("cache_kind") as? String, value.optJSONObject("cache_digests"))
+                value.opt("cache_kind") as? String, value.optJSONObject("cache_digests"), pages, imageCache)
         }
 
         private val chapter = Regex("""(?:OEBPS/chapters/chapter|EPUB/chap)_[0-9]+(?:_b([0-9]+)_([cp])([0-9]+))?\.xhtml""")
+        private val whitespace = Regex("""[\s\p{Zs}]+""")
+        private val legacyInline = Regex("""</?(?:b|strong|i|em|span|u)>""", RegexOption.IGNORE_CASE)
+        private val image = Regex("""<img[\s/>]""", RegexOption.IGNORE_CASE)
         private val identifier = Regex(""">ciweimao_([0-9]+)(?:_|<)""")
 
         private fun prefix(zip: ZipFile, entry: ZipEntry): String {
@@ -195,6 +246,8 @@ internal class EpubChapters(
             val zip = try { ZipFile(file) } catch (_: ZipException) { return null }
             return zip.use {
                 val ids = mutableSetOf<String>()
+                val pictures = illustrationKeys(zip)
+                val pages = mutableMapOf<String, Int>()
                 var bookId: String? = null
                 var count = 0
                 for (entry in zip.entries()) {
@@ -208,7 +261,16 @@ internal class EpubChapters(
                     if (kind == "p") continue
                     if (kind.isEmpty() && entry.name.startsWith("OEBPS/") && entry.size in 1L..2048L &&
                         prefix(zip, entry).contains("</h1><p>本章节内容未审核通过</p></body>")) continue
-                    if (kind == "c") ids += id
+                    if (kind == "c") {
+                        ids += id
+                        // Count rendered occurrences. Multiple pages can share one asset.
+                        if (pictures.isNotEmpty()) {
+                            val n = zip.getInputStream(entry).bufferedReader().use { input ->
+                                image.findAll(input.readText()).count()
+                            }
+                            if (n > 0) pages[id] = n
+                        }
+                    }
                     count++
                 }
                 if (count == 0) return null
@@ -220,7 +282,7 @@ internal class EpubChapters(
                 }
                 val missing = zip.comment?.takeIf { it.startsWith(MISSING_IMAGE_PREFIX) }
                     ?.removePrefix(MISSING_IMAGE_PREFIX)?.split(',')?.toSet().orEmpty()
-                EpubChapters(bookId, ids, count, missing, illustrationKeys(zip), illustrationsKnown = true)
+                EpubChapters(bookId, ids, count, missing, pictures, illustrationsKnown = true, pageCounts = pages)
             }
         }
     }

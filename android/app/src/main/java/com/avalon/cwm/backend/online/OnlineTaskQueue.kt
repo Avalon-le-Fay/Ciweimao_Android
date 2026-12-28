@@ -37,6 +37,7 @@ class OnlineTaskQueue internal constructor(
         var resolvedName: String = request.displayName,
         val timestamp: Long = System.currentTimeMillis(),
         var finishedAt: Long? = null,
+        var result: OnlineBookResult? = null,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("task_id", taskId)
@@ -52,6 +53,7 @@ class OnlineTaskQueue internal constructor(
             .put("error", error ?: JSONObject.NULL)
             .put("ts", timestamp / 1000.0)
             .put("finished_at", finishedAt?.let { it / 1000.0 })
+            .put("result", result?.toJson())
     }
 
     private class Receipt(
@@ -340,6 +342,7 @@ class OnlineTaskQueue internal constructor(
                 synchronized(lock) {
                     val message = result.completionMessage()
                     taskRevision++
+                    record.result = result
                     record.status = "done"
                     record.finishedAt = System.currentTimeMillis()
                     record.percent = 100

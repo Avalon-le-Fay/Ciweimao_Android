@@ -5,6 +5,7 @@ import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.core.RuntimePublication
 import com.avalon.cwm.backend.core.JsonFiles
 import org.json.JSONObject
+import org.jsoup.parser.Parser
 import java.util.UUID
 import java.io.File
 import java.util.zip.ZipFile
@@ -186,6 +187,7 @@ internal object BookPublication {
         deferredCache: Map<File, String> = emptyMap(),
         cacheDigests: Map<String, String> = emptyMap(),
         online: Boolean = false,
+        reusedIds: Set<String> = emptySet(),
         generate: (File, File, File, File) -> Unit,
     ) = synchronized(bookLocks[(stem.hashCode() and Int.MAX_VALUE) % bookLocks.size]) {
         checkActive()
@@ -199,6 +201,7 @@ internal object BookPublication {
         val parts = partsIndex(paths.output, stem)
         val targets = mutableListOf(chapters, images, imageMap, text, epub, marker, parts)
         val selection = selectionKey(selectionIds)
+        lateinit var stage: File
         lateinit var newChapters: File
         lateinit var newEpub: File
         var nextChapters: EpubChapters? = null
@@ -244,18 +247,22 @@ internal object BookPublication {
             val missing = unavailable()
             val previous = chapters.listFiles()
             val nextCount = checkNotNull(newChapters.list()) { "无法读取新分章，已保留原成品" }.size
-            val deduplicated = oldIndex != null && nextCount < oldIndex.count && failed == 0 && missing == 0 &&
-                oldIndex.canDeduplicate(epub, newEpub, nextChapters)
-            if (!deduplicated) {
+            if (oldIndex != null && oldIndex.ids.isNotEmpty() && oldIndex.count > oldIndex.ids.size) {
+                check(failed == 0 && missing == 0 && oldIndex.canDeduplicate(epub, newEpub, nextChapters)) {
+                    "无法确认旧版重复章节的正文一致，已保留原成品"
+                }
+            } else {
                 checkChapterCount(chapters, previous, nextCount)
                 oldIndex?.checkReplacement(nextChapters)
                 if (oldIndex != null && oldIndex.ids.isEmpty()) {
                     val partsMatch = previous.orEmpty().all { old ->
                         val next = File(newChapters, old.name)
-                        old.isFile && !FileTools.isSymbolicLink(old) && next.isFile &&
-                            FileTools.digest(old).contentEquals(FileTools.digest(next))
+                        val original = FileTools.readCachedText(old) ?: return@all false
+                        val updated = FileTools.readCachedText(next) ?: return@all false
+                        original == updated || (online && epub.isFile &&
+                            Parser.unescapeEntities(original, false) == updated)
                     }
-                    check(partsMatch && (if (epub.exists()) oldIndex.coversLegacy(epub, newEpub)
+                    check(partsMatch && (if (epub.exists()) oldIndex.coversLegacy(epub, newEpub, previous?.size == oldIndex.count)
                         else previous?.size == oldIndex.count)) {
                         "无法确认旧版成品的原有正文均已保留，请先备份并移走旧成品"
                     }
@@ -280,8 +287,15 @@ internal object BookPublication {
                 }
             }
             checkActive()
+            if (cacheDigests.isNotEmpty()) {
+                val entry = checkNotNull(nextChapters) { "无法核对新成品的章节" }
+                check(entry.hasCompleteIds && entry.ids == cacheDigests.keys) { "正文版本与成品章号不一致" }
+                ChapterRevisions.load(paths, checkNotNull(entry.bookId)).stage(stage, targets,
+                    if (online) "online" else "local", cacheDigests, reusedIds)
+            }
             deferredCache.keys.map { requireNotNull(it.parentFile) }.distinct().forEach(FileTools::ensureDirectory)
         }) { directory ->
+            stage = directory
             fun staged(file: File) = File(directory, file.relativeTo(paths.root).path)
             newChapters = staged(chapters)
             val newImages = staged(images)

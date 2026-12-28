@@ -352,4 +352,20 @@ class OnlineTaskQueueTest {
         val tasks = queue.tasksSnapshot().getJSONArray("tasks")
         for (index in 0..1) assertEquals("error", tasks.getJSONObject(index).getString("status"))
     }
+
+    @Test fun terminalTaskSeparatesPartialResultsFromCompletionStatus() {
+        val partial = OnlineBookResult("Book", 1, 1, 1, 0, emptyList(), 0, firstFailure = ChapterFailure.RESPONSE)
+        val queue = OnlineTaskQueue({ _, _ -> partial }, {}, { starts.add(it) })
+        queue.enqueue(request("1"))
+        fun task() = queue.tasksSnapshot().getJSONArray("tasks").getJSONObject(0)
+        assertFalse(task().has("result"))
+        starts.single().run()
+        assertEquals("done", task().getString("status"))
+        val details = task().getJSONObject("result")
+        assertEquals(1, details.getInt("got"))
+        assertEquals(1, details.getInt("locked"))
+        assertEquals(1, details.getInt("failed"))
+        assertEquals(ChapterFailure.RESPONSE.description, details.getString("first_failure"))
+        queue.stop()
+    }
 }

@@ -9,6 +9,7 @@ import com.avalon.cwm.backend.core.LocalBookSummary
 import com.avalon.cwm.backend.core.OutputSummary
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.core.RuntimePublication
+import com.avalon.cwm.backend.output.ExportReceipt
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -103,10 +104,13 @@ class CacheRepository(private val paths: RuntimePaths) {
         savedPaths: JSONObject? = null,
         sourceMode: String = "split",
         expectedResolved: JSONObject? = null,
+        rootResolved: JSONObject? = null,
+        refreshing: Boolean = false,
     ): JSONObject {
         require(sourceMode == "split" || sourceMode == "root_split") {
             "无效的分散导入模式: $sourceMode"
         }
+        require((sourceMode == "root_split") == (rootResolved != null)) { "Root 导入缺少实际读取路径" }
         val source = probeSplit(databasePath, booksPath, keysPath)
         return importResolved(
             source,
@@ -117,6 +121,8 @@ class CacheRepository(private val paths: RuntimePaths) {
                 .put("keys_path", normalise(savedPaths?.optString("keys_path") ?: keysPath)).toString(),
             sourceMode,
             expectedResolved = expectedResolved,
+            rootResolved = rootResolved,
+            refreshing = refreshing,
         )
     }
 
@@ -132,8 +138,12 @@ class CacheRepository(private val paths: RuntimePaths) {
                 val saved = savedSplit()
                 val (db, books, keys) = listOf("db_path", "books_path", "keys_path").map { saved.optString(it).trim() }
                 require(db.isNotBlank() && books.isNotBlank() && keys.isNotBlank()) { "没有完整保存的分散导入路径" }
-                if (mode == "root_split") rootImport(db, books, keys)
-                else importResolved(probeSplit(db, books, keys), splitSourceFile, saved.toString(), mode, refreshing = true)
+                if (mode == "root_split") {
+                    require(JsonFiles.readObject(boundSourceFile)?.optJSONObject("read_paths") != null) {
+                        "上次 Root 导入未记录实际路径，请重新导入"
+                    }
+                    rootImport(db, books, keys)
+                } else importResolved(probeSplit(db, books, keys), splitSourceFile, saved.toString(), mode, refreshing = true)
             }
             else -> null
         }
@@ -185,25 +195,32 @@ class CacheRepository(private val paths: RuntimePaths) {
         if (!paths.data.isDirectory) return emptyList()
         val database = runCatching { CiweimaoDatabase.openReadOnly(paths.database) }.getOrNull()
         return try {
-            paths.data.listFiles()?.filter {
+            val directories = paths.data.listFiles()?.filter {
                 it.isDirectory && !FileTools.isSymbolicLink(it) &&
                     it.name.toLongOrNull()?.let { id -> id > 0 && id.toString() == it.name } == true
-            }?.sortedBy { it.name.toLong() }
-                ?.map { directory ->
-                    val id = directory.name
-                    val info = database?.getBookInfo(id.toLong()) ?: JSONObject()
-                    val name = info.optString("book_name", "未知书籍($id)")
-                    LocalBookSummary(
-                        id = id,
-                        name = name,
-                        author = info.optString("author_name", "未知"),
-                        cover = info.optString("cover", ""),
-                        chaptersCached = directory.listFiles()?.asSequence()
-                            ?.filter { it.hasCacheContent() }?.mapNotNull { chapterFileId(it.name) }
-                            ?.distinct()?.count() ?: 0,
-                        unknown = name.contains("未知书籍"),
-                    )
-                }.orEmpty()
+            }.orEmpty()
+            val resumes by lazy { localResumeDirectories(paths, directories.mapTo(mutableSetOf()) { it.name }) }
+            directories.sortedBy { it.name.toLong() }.mapNotNull { directory ->
+                val id = directory.name
+                val info = runCatching { database?.getBookInfo(id.toLong()) }.getOrNull()
+                val name = info?.optString("book_name") ?: "未知书籍($id)"
+                val children = directory.listFiles()
+                if (database != null && info != null && name == "未知书籍($id)" && children?.isEmpty() == true &&
+                    runCatching { database.hasBookRecords(id) }.getOrDefault(true).not() &&
+                    resumes[id].orEmpty().none { it.checkedChildren().any(File::isVerifiedResume) }) {
+                    return@mapNotNull null
+                }
+                LocalBookSummary(
+                    id = id,
+                    name = name,
+                    author = info?.optString("author_name", "未知") ?: "未知",
+                    cover = info?.optString("cover", "").orEmpty(),
+                    chaptersCached = children?.asSequence()
+                        ?.filter { it.hasCacheContent() }?.mapNotNull { chapterFileId(it.name) }
+                        ?.distinct()?.count() ?: 0,
+                    unknown = name.contains("未知书籍"),
+                )
+            }
         } finally {
             database?.close()
         }
@@ -276,25 +293,28 @@ class CacheRepository(private val paths: RuntimePaths) {
             }
             else -> null
         } ?: return null
+        // A book-level DELETE removes all its rows, not just the files in
+        // another backup's selected booksnew. Split reads remain supported.
+        if (source.database.parentFile != source.books.parentFile) return null
         if (!source.matchesBinding(JsonFiles.readObject(boundSourceFile), mode)) return null
         return source.takeIf { it.database.canWrite() && it.books.canWrite() && it.keys.canWrite() }
     }
 
     internal fun requireSeparateExportDirectory(destination: File) = importLock.withLock {
         val roots = mutableSetOf<File>()
-        val (booksPath, keysPath) = when (sourceMode()) {
-            "combined" -> savedCombined().let { it to it }
-            "split" -> savedSplit().let { it.optString("books_path") to it.optString("keys_path") }
-            else -> return@withLock
-        }
         fun addCandidates(path: String, names: List<String>) {
             if (path.isBlank()) return
             val input = File(path)
             if (input.name in names) roots += input
             else names.forEach { roots += File(input, it) }
         }
-        addCandidates(booksPath, listOf("booksnew"))
-        addCandidates(keysPath, keyNames)
+        for (path in favouriteSources() + savedCombined()) {
+            addCandidates(path, listOf("booksnew"))
+            addCandidates(path, keyNames)
+        }
+        val split = savedSplit()
+        addCandidates(split.optString("books_path"), listOf("booksnew"))
+        addCandidates(split.optString("keys_path"), keyNames)
         val bound = JsonFiles.readObject(boundSourceFile)
         for (name in listOf("books", "keys")) {
             val path = bound?.opt(name) ?: bound?.optJSONObject("read_paths")?.opt(name)
@@ -380,6 +400,9 @@ class CacheRepository(private val paths: RuntimePaths) {
     private fun sourceVersionForDeletion(source: WritableCacheSource, ids: List<String>): CacheSourceVersion {
         return readSourceSnapshot(source.database) { copy, databaseVersion ->
             val plan = keysForBooks(copy, source.books, source.keys, ids, external = true)
+            for ((book, names) in plan.checkedFiles) {
+                requireNoExportedBooks(paths, File(source.books, book), names, ::checkActive)
+            }
             // A split import may use an entirely different backup for keys.
             // Paths alone cannot establish ownership across unrelated roots.
             val sameRoot = source.books.parentFile == source.keys.parentFile &&
@@ -419,10 +442,13 @@ class CacheRepository(private val paths: RuntimePaths) {
             }
             // The original tree remains recoverable until both locations commit.
             var committedSource: DeleteStats? = null
+            var damagedDatabase = false
+            var resumeBackup: LocalResumeBackup? = null
             lateinit var internalStats: DeleteStats
             try {
                 lateinit var confirmed: CacheSourceVersion
-                RuntimePublication.publish(paths.root, listOf(paths.data), checkReady = ::checkActive, beforeCommit = {
+                val targets = mutableListOf(paths.data)
+                RuntimePublication.publish(paths.root, targets, checkReady = ::checkActive, beforeCommit = {
                     checkActive()
                     if (source != null) {
                         require(deleteSource() == source) { "原来源已变化，请刷新后重新确认删除" }
@@ -433,9 +459,29 @@ class CacheRepository(private val paths: RuntimePaths) {
                 }) { stage ->
                     val next = RuntimePaths(stage)
                     copyDatabaseFiles(paths.database, next.database)
-                    validateDatabaseSnapshot(paths.database, next.database)
-                    retainPreviousCache(paths.data, next.data, ::checkActive)
-                    internalStats = deleteFromLocation(next.database, next.data, next.keys, ids, "internal")
+                    try {
+                        validateDatabaseSnapshot(paths.database, next.database)
+                    } catch (error: Exception) {
+                        if (source != null || !error.isCorruptCacheDatabase()) throw error
+                        damagedDatabase = true
+                    }
+                    internalStats = if (damagedDatabase) {
+                        // Never guess which keys belong to a book when its
+                        // catalogue is unreadable. Preserve all original DB bytes.
+                        for (suffix in DATABASE_SIDECARS) {
+                            val file = File(next.database.path + suffix)
+                            check(!file.exists() || file.delete()) { "无法重建数据库暂存副本" }
+                        }
+                        copyDatabaseFiles(paths.database, next.database)
+                        verifyCopiedDatabase(paths.database, next.database, ::checkActive)
+                        retainPreviousCache(paths.data, next.data, emptySet(), ::checkActive, ids.toSet())
+                        DeleteStats(ids.sumOf { indexChapterFiles(File(paths.data, it)).size },
+                            0, 0, 0, emptyMap(), true)
+                    } else {
+                        retainPreviousCache(paths.data, next.data, ::checkActive)
+                        deleteFromLocation(next.database, next.data, next.keys, ids, "internal")
+                    }
+                    resumeBackup = archiveLocalResumes(paths, stage, ids.toSet(), targets, ::checkActive)
                     check(internalStats.stagedCleanupOk) { "无法清理暂存缓存，未执行删除" }
                     checkActive()
                     if (source != null) {
@@ -460,6 +506,9 @@ class CacheRepository(private val paths: RuntimePaths) {
             internalStats.rowsByTable.forEach { (table, count) -> tables.put(table, count) }
             JSONObject()
                 .put("deleted", JSONArray(ids))
+                .put("database_unavailable", damagedDatabase)
+                .put("removed_resume_chapters", resumeBackup?.count ?: 0)
+                .put("resume_backup", resumeBackup?.directory?.path)
                 .put("encrypted_chapters", internalStats.encryptedChapters)
                 .put("keys", internalStats.keys)
                 .put("database_chapters", internalStats.databaseChapters)
@@ -660,13 +709,15 @@ class CacheRepository(private val paths: RuntimePaths) {
         mode: String,
         refreshing: Boolean = false,
         expectedResolved: JSONObject? = null,
+        rootResolved: JSONObject? = null,
     ): JSONObject = importLock.withLock {
         checkActive()
         require(source.ok) { "缓存来源不完整: ${source.missing.joinToString("、")}" }
         val database = requireNotNull(source.database)
         val books = requireNotNull(source.books)
         val keys = requireNotNull(source.keys)
-        val resolved = source.resolved()
+        val copiedPaths = source.resolved()
+        val resolved = rootResolved ?: copiedPaths
         fun verifyResolution(expected: JSONObject, current: JSONObject) {
             require(listOf("database", "books", "keys").all { expected.opt(it) == current.opt(it) }) {
                 "来源路径与检测结果不一致，请重新检测后再导入"
@@ -705,10 +756,12 @@ class CacheRepository(private val paths: RuntimePaths) {
         require(binding == null || binding == WritableCacheSource(database.canonicalFile, books.canonicalFile, keys.canonicalFile)) {
             "来源已变化，请核对后重新导入"
         }
-        RuntimePublication.publish(paths.root, listOf(paths.data, config, sourceModeFile, boundSourceFile), checkReady = {
+        var databaseBackup: File? = null
+        val targets = mutableListOf(paths.data, config, sourceModeFile, boundSourceFile)
+        RuntimePublication.publish(paths.root, targets, checkReady = {
             checkActive()
             val current = probe(source.databaseInput, source.booksInput, source.keysInput, source.mode)
-            verifyResolution(resolved, current.resolved())
+            verifyResolution(copiedPaths, current.resolved())
             check(binding == resolveBinding()) { "导入期间来源已变化，请核对后重试" }
         }) { stage ->
             val incoming = RuntimePaths(stage)
@@ -737,12 +790,22 @@ class CacheRepository(private val paths: RuntimePaths) {
                 bookCount++
             }
             checkActive()
-            validateDatabaseSnapshot(database, incoming.database, replacingLibrary = true)
+            validateDatabaseSnapshot(database, incoming.database, replacingLibrary = true,
+                backupDamaged = if (refreshing) null else {
+                    {
+                        val backup = paths.stateFile(".database-backup-${UUID.randomUUID()}")
+                        val preserved = File(stage, "${backup.name}/${paths.database.name}")
+                        copyDatabaseFiles(paths.database, preserved)
+                        verifyCopiedDatabase(paths.database, preserved, ::checkActive)
+                        targets += backup
+                        databaseBackup = backup
+                    }
+                })
             val incomingKeys = indexCacheKeys(incoming.keys, checkActive = ::checkActive)
             chapterCount = checkCacheMerge(paths.data, incoming.data, incomingKeys, ::checkActive)
             val writable = binding?.takeIf { !refreshing || previouslyBound }
             val bound = writable?.resolved()?.put("mode", mode) ?: JSONObject()
-            if (mode == "combined" || mode == "split") bound.put("read_paths", resolved)
+            bound.put("read_paths", resolved)
             if (writable != null) {
                 val records = CiweimaoDatabase.openReadOnly(incoming.database).use {
                     it.catalogueVersions(imported.keys, ::checkActive)
@@ -761,6 +824,7 @@ class CacheRepository(private val paths: RuntimePaths) {
             .put("books", bookCount)
             .put("chapters", chapterCount)
             .put("mode", mode)
+            .put("database_backup", databaseBackup?.path)
             .put("resolved", resolved)
     }
 
@@ -776,13 +840,11 @@ class CacheRepository(private val paths: RuntimePaths) {
 
     // Recheck the source after copying the last chapter, before SQLite is
     // allowed to merge the copied journal into the private database.
-    private fun validateDatabaseSnapshot(source: File, destination: File, replacingLibrary: Boolean = false) {
+    private fun validateDatabaseSnapshot(
+        source: File, destination: File, replacingLibrary: Boolean = false, backupDamaged: (() -> Unit)? = null,
+    ) {
         verifyCopiedDatabase(source, destination, ::checkActive)
-        val opened = SQLiteDatabase.openDatabase(
-            destination.absolutePath,
-            null,
-            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-        )
+        val opened = openCacheDatabase(destination, SQLiteDatabase.OPEN_READWRITE)
         try {
             opened.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { cursor ->
                 check(cursor.moveToNext() && cursor.getInt(0) == 0 && cursor.getLong(1) == cursor.getLong(2)) {
@@ -793,7 +855,7 @@ class CacheRepository(private val paths: RuntimePaths) {
                 check(cursor.moveToNext() && cursor.getString(0) == "ok") { "导入的数据库未通过完整性检查" }
             }
             require(isCacheDatabase(opened::tableColumns)) { "数据库中没有可识别的书籍或章节表，请检查导入来源" }
-            if (replacingLibrary) opened.checkReplacement(paths, requireNotNull(destination.parentFile), ::checkActive)
+            if (replacingLibrary) opened.checkReplacement(paths, requireNotNull(destination.parentFile), ::checkActive, backupDamaged)
         } finally {
             opened.close()
         }
@@ -806,6 +868,21 @@ class CacheRepository(private val paths: RuntimePaths) {
 
 internal fun refreshedSourceMode(mode: String, explicit: String?): String =
     if (explicit?.trim() == mode) mode else "legacy_$mode"
+
+// Older app versions could write a numeric book name inside another backup.
+// Even a pending receipt rules out deleting the TXT as an encrypted chapter.
+internal fun requireNoExportedBooks(
+    paths: RuntimePaths, directory: File, names: Set<String>, checkActive: () -> Unit = {},
+) {
+    if (!paths.stateFile(".exports").exists()) return
+    for (name in names) {
+        checkActive()
+        if (!name.endsWith(".txt")) continue
+        require(!ExportReceipt.exists(paths, directory, name.removeSuffix(".txt"))) {
+            "原来源中包含已导出的 TXT，请保留原来源，仅删除内部副本"
+        }
+    }
+}
 
 private val DATABASE_SIDECARS = SNAPSHOT_SIDECARS + "-shm"
 
@@ -822,8 +899,10 @@ internal fun retainPreviousCache(
     previous: File, incoming: File, checkActive: () -> Unit = {},
 ) = retainPreviousCache(previous, incoming, emptySet(), checkActive)
 
-private fun retainPreviousCache(
+internal fun retainPreviousCache(
     previous: File, incoming: File, replacedKeys: Set<String>, checkActive: () -> Unit,
+    removedBooks: Set<String> = emptySet(),
+    skipDatabase: Boolean = true,
 ) {
     fun merge(directory: File, target: File) {
         // Capture the incoming IDs before retaining any earlier files. An old
@@ -833,7 +912,8 @@ private fun retainPreviousCache(
         } else emptySet()
         for (child in directory.checkedChildren()) {
             checkActive()
-            if (directory == previous && (child.name == "novelCiwei.db" ||
+            if (directory == previous && child.name in removedBooks) continue
+            if (skipDatabase && directory == previous && (child.name == "novelCiwei.db" ||
                     DATABASE_SIDECARS.any { child.name == "novelCiwei.db$it" })) continue
             check(!FileTools.isSymbolicLink(child)) { "缓存包含无效链接：${child.name}" }
             val next = File(target, child.name)

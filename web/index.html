@@ -1893,6 +1893,7 @@ html[data-theme="dark"] .settings-close{background:rgba(255,255,255,.08)}
 .settings-text{flex:1 1 auto;min-width:0}
 .settings-text b{display:block;font-size:14px;font-weight:600;color:var(--white)}
 .settings-text span{display:block;font-size:11.5px;color:var(--gray);margin-top:2px;word-break:break-all}
+#network-lan-url select{max-width:100%;min-height:36px;background:var(--card2);color:var(--white);font:inherit;border:1px solid rgba(120,130,145,.22);border-radius:8px}
 .settings-sw{
   width:48px;height:28px;flex:0 0 auto;position:relative;padding:0;border:0;border-radius:999px;cursor:pointer;
   background:rgba(120,130,145,.30);transition:background-color .2s ease;
@@ -2193,7 +2194,7 @@ html[data-theme="dark"] .fr-card{background:color-mix(in srgb,var(--card) 97%,tr
         <div class="auth-device-status" id="on-transport-status" role="status" aria-live="polite">自动：真机使用官方原生传输；模拟器等环境自动改用兼容传输，避免闪退。</div>
         <div class="auth-device-title">在线请求设备参数</div>
         <div class="auth-device-options" role="radiogroup" aria-label="在线请求设备参数">
-          <label class="auth-device-option"><input type="radio" name="online-device-mode" value="compat" checked><span class="auth-device-copy"><strong>兼容占位（默认）</strong><small>保持原有请求参数，不读取或发送本机型号。</small></span></label>
+          <label class="auth-device-option"><input type="radio" name="online-device-mode" value="compat" checked><span class="auth-device-copy"><strong>兼容占位（默认）</strong><small>应用在本机读取设备信息，用于显示型号和检查安装包兼容性。在线请求不发送本机型号。</small></span></label>
           <label class="auth-device-option"><input type="radio" name="online-device-mode" value="real" id="online-device-real"><span class="auth-device-copy"><strong>发送本机型号参数</strong><small>发送厂商、型号、系统版本、构建信息和 ABI；不读取 IMEI、Android ID、序列号或 MAC。</small></span></label>
         </div>
         <div class="auth-device-status" id="online-device-status" role="status" aria-live="polite">正在检查 APK 设备信息接口…</div>
@@ -2252,6 +2253,7 @@ html[data-theme="dark"] .fr-card{background:color-mix(in srgb,var(--card) 97%,tr
     </div>
     <div class="hint">扫描 data/ 下已提取的加密缓存。勾选后点底部按钮开始解密导出 TXT + EPUB。</div>
     <div id="cache-refresh-mode" class="hint"></div>
+    <div id="cache-db-backup" class="hint" aria-live="polite" hidden></div>
     <div id="cache-delete-result" class="hint" aria-live="polite" hidden></div>
     <div id="local-unmatched" aria-live="polite"></div>
     <div id="local-list"></div>
@@ -2522,8 +2524,20 @@ async function loadNetworkAddresses(){
     if(request!==networkRequestId)return;
     if(typeof info.lan_enabled!=='boolean'||typeof info.lan_requested!=='boolean')throw new Error('状态不完整');
     local.textContent=info.local_url||location.origin;
-    lan.textContent=!info.lan_enabled?'已关闭（仅本机可访问）':
-      (info.lan_urls&&info.lan_urls.length?info.lan_urls.join(' · '):'未连接局域网');
+    const urls=info.lan_enabled&&Array.isArray(info.lan_urls)?info.lan_urls:[];
+    const previous=lan.querySelector('select');
+    lan.textContent=!info.lan_enabled?'已关闭（仅本机可访问）':urls[0]||'未连接局域网';
+    if(urls.length>1){
+      const select=document.createElement('select');
+      select.setAttribute('aria-label','选择要复制的局域网地址');
+      for(const url of urls){
+        const option=document.createElement('option');
+        option.value=url;option.textContent=url;
+        select.appendChild(option);
+      }
+      if(previous&&urls.includes(previous.value))select.value=previous.value;
+      lan.textContent='';lan.appendChild(select);
+    }
     return info;
   }catch(e){
     if(request!==networkRequestId)return;
@@ -3410,6 +3424,15 @@ async function pollProgress(){
 }
 
 
+function showImportResult(result,message){
+  if(result.database_backup){
+    const notice=$('#cache-db-backup');
+    notice.textContent='损坏的内部数据库已备份至 '+result.database_backup;
+    notice.hidden=false;
+    message+='。'+notice.textContent;
+  }
+  toast(message);
+}
 $('#btn-refresh').onclick=async()=>{
   const button=$('#btn-refresh');
   if(button.disabled)return;
@@ -3430,7 +3453,7 @@ $('#btn-refresh').onclick=async()=>{
     if(refreshed.ok){
       if(requestId===stateRequestId)applyLocalLists(refreshed.local||[],refreshed.library||[],refreshed);
       else await loadState();
-      toast('已重新读取导入来源：'+refreshed.result.books+' 本 / '+refreshed.result.chapters+' 章');
+      showImportResult(refreshed.result,'已重新读取导入来源：'+refreshed.result.books+' 本 / '+refreshed.result.chapters+' 章');
     }else if(refreshed.no_source){
       if(await loadState())toast('未保存导入来源，仅刷新内部 data/');
     }else{
@@ -3794,9 +3817,9 @@ window.cwmNativeDownloadResult=result=>{
   if(result.type==='completed'){
     const files=Array.isArray(result.files)?result.files:[];
     const missing=Array.isArray(result.optional_missing)?result.optional_missing:[];
-    const summary='已保存 '+files.length+' 个文件到 '+(result.directory||'所选目录')+optionalNotice([],missing);
-    if(submitted)showExportReport(summary,{saved_names:files,optional_missing:missing},true);
-    else toast(summary);
+    const subject=!submitted&&files.length===1?'「'+files[0]+'」':files.length+' 个文件';
+    const summary='已保存 '+subject+'到 '+(result.directory||'所选目录')+optionalNotice([],missing);
+    showExportReport(summary,{saved_names:files,optional_missing:missing},true);
     if(result.clear_selection&&submitted)finishOutputSelection(submitted,submitted.names,[],missing);
     loadNativeDownloadDirectory();
   }else if(result.type==='error'){
@@ -3807,7 +3830,7 @@ window.cwmNativeDownloadResult=result=>{
       const failed=Array.isArray(result.failed_names)?result.failed_names:submitted.names.filter(name=>!saved.includes(name));
       const actual=Array.isArray(result.files)&&result.files.length===saved.length?result.files:saved;
       showExportReport(summary,{saved_names:actual,failed_names:failed},true);
-    }else toast(summary);
+    }else showExportReport(summary,{failed_names:result.failed_names},true);
   }
   return true;
 };
@@ -4020,7 +4043,7 @@ $('#btn-local-delete').onclick=async()=>{
     title:'删除 '+ids.length+' 本书的本地缓存',
     messageHtml:'<b>'+scope+'</b><br>书号　'+esc(ids.join('、'))+'<br>内部副本　'+localCount+
       (offerLocal?'<br>'+sourceCounts+'<br>'+esc(displaySourcePaths(paths)).replace(/\n/g,'<br>'):'')+
-      '<br>清除加密章节、相关密钥及缓存记录。<br>保留书架记录、阅读进度、已导出的 TXT/EPUB。<br>此操作不可恢复。',
+      '<br>清除加密章节、相关密钥及缓存记录。<br>已核实的本地续传正文将移至内部备份，不再自动复用。<br>保留书架记录、阅读进度、已导出的 TXT/EPUB。<br>此操作不可恢复。',
     icon:'🗑️',offerLocal,okText:offerLocal?'删除原来源和内部副本':'仅删内部副本'
   });
   if(!confirmed||button.disabled)return;
@@ -4039,6 +4062,8 @@ $('#btn-local-delete').onclick=async()=>{
     else await loadState();
     const receipt='已删除 '+r.deleted.length+' 本缓存。内部副本 '+r.encrypted_chapters+' 章、'+r.keys+' 份密钥。'+
       (r.source_deleted?'原来源 '+r.source_encrypted_chapters+' 章、'+r.source_keys+' 份密钥。':'原来源未删除。')+
+      (r.resume_backup?'已隔离 '+r.removed_resume_chapters+' 份续传正文，内部备份位于 '+r.resume_backup+'。':'')+
+      (r.database_unavailable===true?'内部数据库损坏，原库和密钥已保留，请重新导入完整备份。':'')+
       (r.staged_cleanup_ok===false?'原来源部分暂存文件未清理':'');
     const result=$('#cache-delete-result');
     result.hidden=false;result.textContent='上次删除　'+receipt;
@@ -4218,7 +4243,7 @@ function splitSourceCard(info){
 }
 
 async function finishCacheImport(result,page){
-  toast('导入成功: '+result.books+' 本书 / '+result.chapters+' 章 / '+result.keys+' 密钥');
+  showImportResult(result,'导入成功: '+result.books+' 本书 / '+result.chapters+' 章 / '+result.keys+' 密钥');
   loadSources();
   await loadState();
   if(page===pageRevision)document.querySelector('.tab[data-tab="local"]').click();
@@ -5010,7 +5035,8 @@ function invalidatePasswordCode(){
 }
 const resetSends=new Map();
 function resetTarget(){
-  return JSON.stringify(authPayload({login_name:$('#reset-name').value.trim()}));
+  // 与服务端共用登录版本、目标和协议。传输方式及设备显示设置不改变发码目标。
+  return JSON.stringify([loginRevision,$('#reset-name').value.trim(),_ver()]);
 }
 function syncResetSend(){
   const now=Date.now(),button=$('#btn-reset-code');
@@ -5028,6 +5054,7 @@ function invalidateResetCode(){
 }
 function invalidateVerificationInputs(){
   invalidatePhoneSms();invalidatePasswordCode();invalidateResetCode();
+  if(!$('#password-reset-panel').hidden)syncResetSend();
 }
 $('#pwd-name').addEventListener('input',invalidatePasswordCode);
 $('#pwd-pass').addEventListener('input',invalidatePasswordCode);
@@ -5083,17 +5110,22 @@ $('#btn-reset-code').onclick=async()=>{
   const state={until:0};
   resetSends.set(target,state);syncResetSend();
   const current=()=>target===resetTarget()&&!$('#password-reset-panel').hidden;
+  let reply;
   try{
-    const r=await authApi('/api/online/password_reset/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body:target});
-    if(!r||typeof r.ok!=='boolean')throw Error('回执不完整');
-    if(!r.ok){resetSends.delete(target);if(current())toast(r.error||'验证码发送失败');return;}
-    state.until=Date.now()+60000;
-    if(current())toast('验证码已发送');
+    const body=JSON.stringify(authPayload({login_name:name}));
+    reply=await authApi('/api/online/password_reset/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body});
   }catch(e){
-    state.until=Date.now()+60000;
-    if(current())toast('发送结果未确认，请先检查验证码，稍后再试');
-  }finally{
-    if(current())syncResetSend();
+    if(e.status>=400&&e.status<500&&e.data&&e.data.ok===false)reply=e.data;
+  }
+  const uncertain=!reply||typeof reply.ok!=='boolean'||reply.send_uncertain===true;
+  const retry=reply&&reply.retry_after_seconds;
+  const seconds=Number.isSafeInteger(retry)&&retry>0?retry:uncertain||reply.ok?60:0;
+  if(seconds)state.until=Date.now()+seconds*1000;
+  else resetSends.delete(target);
+  if(current()){
+    syncResetSend();
+    if(uncertain)toast('发送结果未确认，请先检查验证码，稍后再试');
+    else toast(reply.ok?'验证码已发送':reply.error||'验证码发送失败');
   }
 };
 $('#btn-reset-submit').onclick=async()=>{
@@ -5464,7 +5496,7 @@ async function onlineDownload(bid,chapters,name,chapterIds,onAccepted,report=toa
     if(!r.ok||!r.task_id||r.request_id!==requestId)throw new Error('提交回执不完整');
     pendingDownloads.delete(book);
     unconfirmedDownloads.delete(key);
-    if(onAccepted)onAccepted();
+    if(onAccepted)onAccepted({task_id:r.task_id,request_id:requestId,book_id:book,status:'accepted'});
     if(r.duplicate){toast('已确认原下载请求，请查看任务或成品列表');return;}
     if(revision===loginRevision)toast(r.queued?'已加入队列（第 '+r.position+' 位）':'开始下载 '+book);
   }catch(error){
@@ -5771,23 +5803,47 @@ $('#chap-select-all').onclick=function(){
 function checkedChapterIds(){
   return Array.from($('#chap-list').querySelectorAll('input[data-chapter-id]:checked'),x=>x.dataset.chapterId);
 }
+function selectionOutcome(task){
+  if(task.status==='missing')return '队列中已找不到原任务，请先核对下载历史和成品。';
+  const result=task.result;
+  if(!result)return task.message?'上次下载结果\n'+task.message:'上次下载任务已完成，请核对成品。';
+  const details=[];
+  if(result.locked>0)details.push('未购 '+result.locked);
+  if(result.pending>0)details.push('未审核 '+result.pending);
+  if(result.failed>0)details.push('失败 '+result.failed);
+  if(result.missing_images>0)details.push('缺少插图 '+result.missing_images+' 张');
+  if(result.missing_cover)details.push('缺少封面');
+  return '上次下载完成 '+result.got+' 章'+(details.length?'，'+details.join('，'):'')+'。请核对成品。';
+}
 // A delayed receipt may arrive before the reopened picker has loaded its rows.
-function showRecoveredSelection(tasks){
-  const button=$('#chap-modal-ok'),previous=button._recovered;
-  if(!previous)return;
-  if(previous.revision!==loginRevision){delete button._recovered;return;}
+function showRecoveredSelection(tasks,started){
+  const button=$('#chap-modal-ok'),recoveries=button._recovered;
+  if(!recoveries)return;
+  const active=String(_chapModalBid);
   if(tasks){
-    const update=tasks.find(t=>t.task_id===previous.task.task_id);
-    if(!update||previous.task.status===update.status)return;
-    previous.task=update;
+    // Only a successful poll started after the acknowledgement can establish absence.
+    let changed=false;
+    for(const [book,entry] of recoveries){
+      if(entry.revision!==loginRevision){recoveries.delete(book);continue;}
+      if(started&&!started.has(entry))continue;
+      const old=entry.task;
+      if(old.status==='done'||old.status==='error')continue;
+      const update=tasks.find(t=>t.task_id===old.task_id);
+      if((update?update.status:'missing')===old.status)continue;
+      entry.task=update||{task_id:old.task_id,status:'missing'};
+      if(book===active)changed=true;
+    }
+    if(!changed)return;
   }
-  if(!_chapSelectionData||String(_chapModalBid)!==String(previous.bid)||
+  const previous=recoveries.get(active);
+  if(!previous||previous.revision!==loginRevision||!_chapSelectionData||
      JSON.stringify(checkedChapterIds().sort())!==previous.ids)return;
   const feedback=$('#chap-feedback');
-  if(previous.task.status==='done'){
-    feedback.textContent='上次选择的章节已下载完成，请在成品页查看。';
-    button._retrySelection={seq:_chapSeq,serial:$('#chap-list')._selectionSerial};
-    button.disabled=false;button.textContent='重新下载';
+  delete button._retrySelection;
+  if(previous.task.status==='done'||previous.task.status==='missing'){
+    feedback.textContent=selectionOutcome(previous.task);
+    button._retrySelection={seq:_chapSeq,serial:$('#chap-list')._selectionSerial,message:feedback.textContent};
+    button.disabled=false;button.textContent=previous.task.status==='done'?'重新下载':'核对后重试';
   }else if(previous.task.status==='error'){
     feedback.textContent='上次下载失败，请查看任务详情';
     button.disabled=false;button.textContent='开始下载';
@@ -5803,12 +5859,13 @@ $('#chap-modal-ok').onclick=async function(){
   }
   const chapterIds=checkedChapterIds(),seq=_chapSeq;
   const serial=$('#chap-list')._selectionSerial;
-  const unchanged=()=>seq===_chapSeq&&serial===$('#chap-list')._selectionSerial&&
+  const unchanged=()=>revision===loginRevision&&seq===_chapSeq&&serial===$('#chap-list')._selectionSerial&&
     JSON.stringify(checkedChapterIds())===JSON.stringify(chapterIds);
   const feedback=$('#chap-feedback');
   const retry=$('#chap-modal-ok')._retrySelection;
   if(retry&&retry.seq===seq&&retry.serial===serial){
-    if(!await confirmDialog({title:'重新下载这些章节？',message:'上次选择已下载完成，确认再次提交相同章节？',okText:'重新下载',primary:true})||!unchanged())return;
+    if(!await confirmDialog({title:'重新下载这些章节？',message:retry.message+'\n确认再次提交相同章节？',okText:'重新下载',primary:true})||
+       !unchanged()||retry!==$('#chap-modal-ok')._retrySelection)return;
   }
   feedback.textContent='';
   const report=message=>{if(unchanged())feedback.textContent=message;else toast(message);};
@@ -5819,16 +5876,18 @@ $('#chap-modal-ok').onclick=async function(){
   const button=$('#chap-modal-ok');
   button.disabled=true;button.textContent='提交中…';
   try{
-    delete button._retrySelection;
-    delete button._recovered;
     await onlineDownload(bid,'',name,chapterIds,task=>{
-      if(unchanged()){closeChapModal();return;}
-      if(!task||loginRevision!==revision)return;
-      button._recovered={bid,revision,ids:JSON.stringify(chapterIds.slice().sort()),task};
-      showRecoveredSelection();
+      if(loginRevision!==revision)return;
+      const book=String(bid);
+      if(task){
+        if(!button._recovered)button._recovered=new Map();
+        button._recovered.set(book,{revision,ids:JSON.stringify(chapterIds.slice().sort()),task});
+      }
+      if(unchanged())closeChapModal();
+      else if(task)showRecoveredSelection();
     },report);
   }finally{
-    if(seq===_chapSeq){
+    if(seq===_chapSeq&&serial===$('#chap-list')._selectionSerial){
       button.disabled=checkedChapterIds().length===0;button.textContent='开始下载';
     }
   }
@@ -5926,6 +5985,8 @@ async function onlinePoll(){
     if(document.hidden){onlinePollResume=loop;return;}
     onlinePoll.requested=false;
     const started=[...pendingDownloads].filter(([,item])=>item.checking);
+    const recovered=$('#chap-modal-ok')._recovered;
+    const known=recovered&&new Set(recovered.values());
     try{
       const data=await pollApi('/api/online/tasks');
       if(!data||typeof data.running!=='boolean'||!Array.isArray(data.tasks))throw new Error('下载进度读取失败');
@@ -5935,7 +5996,7 @@ async function onlinePoll(){
       updateDlFab(tasks);
       handleDownloadVerification(tasks);
       const checking=reconcileDownloads(tasks,started);
-      if($('#chap-modal-ok')._recovered)showRecoveredSelection(tasks);
+      if(known&&known.size)showRecoveredSelection(tasks,known);
       const finished=tasks.filter(t=>t.status==='done'||t.status==='error');
       if(finished.length&&logTaskOnce(finished))renderDlLog();
       if(Number.isFinite(data.task_revision))onlineTaskRevision=data.task_revision;
@@ -6161,18 +6222,24 @@ function logTaskOnce(tasks){
     const arr=Array.isArray(saved)?saved.filter(r=>r&&typeof r==='object'):[];
     const existing=new Map(arr.map(row=>[row.key,row])),cleared=clearedDownloadKeys();
     const newest=[],seen=new Set();
-    // 队列按入队顺序返回。一批合并后再截断，避免更早的一条挤掉尚未匹配的历史。
+    // 旧任务可能没有时间戳，按入队顺序沿用相邻的时间，避免重载时挤掉较新的记录。
+    let fallback=Date.now();
     for(let i=tasks.length-1;i>=0;i--){
       const p=tasks[i],key=_downloadTaskKey(p);
       if(seen.has(key)||cleared.has(key))continue;
       seen.add(key);
       if(_loggedTaskKeys.has(key)&&!existing.has(key))continue;
       const timestamp=Number(p.finished_at||p.ts);
-      newest.push(existing.get(key)||{key,t:Number.isFinite(timestamp)&&timestamp>0?Math.round(timestamp*1000):Date.now(),bid:String(p.book_id||''),
-        name:p.name||'',msg:p.message||'',err:!!p.error||p.status==='error'});
+      const row=existing.get(key)||{key,t:Number.isFinite(timestamp)&&timestamp>0?Math.round(timestamp*1000):fallback,bid:String(p.book_id||''),
+        name:p.name||'',msg:p.message||'',err:!!p.error||p.status==='error'};
+      if(Number.isFinite(row.t))fallback=row.t;
+      newest.push(row);
     }
     if(newest.length){
-      const merged=newest.concat(arr.filter(row=>!seen.has(row.key))).slice(0,30);
+      const merged=newest.concat(arr.filter(row=>!seen.has(row.key)));
+      // 切换登录时等待任务可先结束。合并后按结束时间排序，再保留最近 30 条。
+      merged.sort((a,b)=>(Number(b.t)||0)-(Number(a.t)||0));
+      merged.length=Math.min(merged.length,30);
       cwmStorage.setItem('cwm-dllog',JSON.stringify(merged));
     }
     tasks.forEach(task=>_loggedTaskKeys.add(_downloadTaskKey(task)));
@@ -6355,19 +6422,43 @@ else syncPageActivity();
   function applyMenuStyle(id,showToast){const item=menuStyles.find(x=>x.id===id)||menuStyles[0];selectedStyle=item.id;root.dataset.menuStyle=item.id;cwmStorage.setItem('cwm-menu-style-v1',item.id);styleGrid.querySelectorAll('.menu-choice').forEach(el=>el.classList.toggle('selected',el.dataset.menuStyle===item.id));requestAnimationFrame(()=>{if(typeof moveIndToActive==='function')moveIndToActive()});if(showToast)notify('菜单栏样式：'+item.name)}
   function applyMenuMotion(id,showToast){const item=motions.find(x=>x.id===id)||motions[0];selectedMotion=item.id;root.dataset.menuMotion=item.id;cwmStorage.setItem('cwm-menu-motion-v1',item.id);motionGrid.querySelectorAll('.motion-choice').forEach(el=>el.classList.toggle('selected',el.dataset.menuMotion===item.id));if(showToast)notify('菜单栏动效：'+item.name)}
   function updateCustomPreviews(){customDayPreview.style.background=draftCustom.day;customNightPreview.style.background=draftCustom.night;customDayPreview.style.color=onAccent(draftCustom.day);customNightPreview.style.color=onAccent(draftCustom.night);customDayPreview.querySelector('strong').textContent=draftCustom.day;customNightPreview.querySelector('strong').textContent=draftCustom.night;}
-  function syncWheelUI(){const hex=draftCustom[editingCustomTarget],hsv=hexToHsv(hex);wheelState=hsv;valueRange.value=Math.round(hsv.v*100);hexInput.value=hex;const radius=Math.min(wheel.clientWidth,wheel.clientHeight)/2,angle=hsv.h*Math.PI/180,distance=hsv.s*radius*.88;wheelThumb.style.left=(50+Math.cos(angle)*distance/radius*50)+'%';wheelThumb.style.top=(50+Math.sin(angle)*distance/radius*50)+'%';wheel.style.setProperty('--wheel-darkness',String(1-hsv.v));wheel.style.setProperty('--wheel-color',hex);wheel.setAttribute('aria-valuetext',(editingCustomTarget==='day'?'日间 ':'夜间 ')+hex);document.querySelectorAll('[data-custom-target]').forEach(el=>el.classList.toggle('active',el.dataset.customTarget===editingCustomTarget));updateCustomPreviews();}
+  // 纯黑无法反推出色相和饱和度，日间、夜间各自保留编辑过程中的 HSV。
+  const wheelDrafts={};
+  function syncWheelUI(){
+    const hex=draftCustom[editingCustomTarget];
+    const hsv=wheelDrafts[editingCustomTarget]||hexToHsv(hex);
+    if(hsv.initialV==null)hsv.initialV=hsv.v;
+    wheelState=wheelDrafts[editingCustomTarget]=hsv;
+    valueRange.value=Math.round(hsv.v*100);hexInput.value=hex;
+    const angle=hsv.h*Math.PI/180,distance=hsv.s*44;
+    wheelThumb.style.left=(50+Math.cos(angle)*distance)+'%';
+    wheelThumb.style.top=(50+Math.sin(angle)*distance)+'%';
+    wheel.style.setProperty('--wheel-darkness',String(1-hsv.v));
+    wheel.style.setProperty('--wheel-color',hex);
+    wheel.setAttribute('aria-valuetext',(editingCustomTarget==='day'?'日间 ':'夜间 ')+hex);
+    document.querySelectorAll('[data-custom-target]').forEach(el=>el.classList.toggle('active',el.dataset.customTarget===editingCustomTarget));
+    updateCustomPreviews();
+  }
   function previewDraft(){setAccentVars(customPalette(draftCustom));updateCustomPreviews();}
-  function setDraftFromHsv(h,s,v){wheelState={h:h,s:s,v:v};draftCustom[editingCustomTarget]=hsvToHex(h,s,v);syncWheelUI();previewDraft();}
+  function setDraftFromHsv(h,s,v){
+    wheelDrafts[editingCustomTarget]={h,s,v,initialV:wheelState.initialV};
+    draftCustom[editingCustomTarget]=hsvToHex(h,s,v);syncWheelUI();previewDraft();
+  }
   function updateWheelFromClientPoint(clientX,clientY){const rect=wheel.getBoundingClientRect(),cx=rect.left+rect.width/2,cy=rect.top+rect.height/2,dx=clientX-cx,dy=clientY-cy,radius=Math.min(rect.width,rect.height)/2*.88,h=(Math.atan2(dy,dx)*180/Math.PI+360)%360,s=Math.min(1,Math.hypot(dx,dy)/radius);setDraftFromHsv(h,s,wheelState.v);}
   function beginWheel(clientX,clientY){wheelDragging=true;updateWheelFromClientPoint(clientX,clientY)}
   if(window.PointerEvent){wheel.addEventListener('pointerdown',e=>{beginWheel(e.clientX,e.clientY);if(wheel.setPointerCapture)wheel.setPointerCapture(e.pointerId)});wheel.addEventListener('pointermove',e=>{if(wheelDragging)updateWheelFromClientPoint(e.clientX,e.clientY)});wheel.addEventListener('pointerup',()=>{wheelDragging=false});wheel.addEventListener('pointercancel',()=>{wheelDragging=false});}
   else{wheel.addEventListener('touchstart',e=>{if(e.touches[0]){e.preventDefault();beginWheel(e.touches[0].clientX,e.touches[0].clientY)}},{passive:false});wheel.addEventListener('touchmove',e=>{if(wheelDragging&&e.touches[0]){e.preventDefault();updateWheelFromClientPoint(e.touches[0].clientX,e.touches[0].clientY)}},{passive:false});wheel.addEventListener('touchend',()=>{wheelDragging=false});}
   wheel.addEventListener('keydown',e=>{let h=wheelState.h,s=wheelState.s;if(e.key==='ArrowLeft')h-=2;else if(e.key==='ArrowRight')h+=2;else if(e.key==='ArrowUp')s=Math.min(1,s+.02);else if(e.key==='ArrowDown')s=Math.max(0,s-.02);else return;e.preventDefault();setDraftFromHsv(h,s,wheelState.v)});
-  valueRange.addEventListener('input',()=>setDraftFromHsv(wheelState.h,wheelState.s,Number(valueRange.value)/100));
-  hexInput.addEventListener('change',()=>{const hex=normalizeHex(hexInput.value);if(!hex){hexInput.value=draftCustom[editingCustomTarget];notify('请输入 6 位 HEX 颜色');return}draftCustom[editingCustomTarget]=hex;syncWheelUI();previewDraft()});
+  valueRange.addEventListener('input',()=>{
+    const percent=Number(valueRange.value),initial=wheelState.initialV;
+    // 恢复到原滑块位置时用精确明度，避免整数百分比舍入改变原来的 HEX。
+    const value=percent===Math.round(initial*100)&&percent>0?initial:percent/100;
+    setDraftFromHsv(wheelState.h,wheelState.s,value);
+  });
+  hexInput.addEventListener('change',()=>{const hex=normalizeHex(hexInput.value);if(!hex){hexInput.value=draftCustom[editingCustomTarget];notify('请输入 6 位 HEX 颜色');return}draftCustom[editingCustomTarget]=hex;delete wheelDrafts[editingCustomTarget];syncWheelUI();previewDraft()});
   document.querySelectorAll('[data-custom-target]').forEach(el=>el.addEventListener('click',()=>{editingCustomTarget=el.dataset.customTarget;syncWheelUI()}));
   function restoreCommittedAccent(){draftCustom={...committedCustom};applyAccent(selectedAccent,false)}
-  function showPage(page){if(page==='custom-colors'){draftCustom={...committedCustom};editingCustomTarget='day';requestAnimationFrame(()=>{syncWheelUI();previewDraft()})}else if(sheet.classList.contains('custom-color-level'))restoreCommittedAccent();sheet.classList.toggle('motion-level',page==='motions');sheet.classList.toggle('custom-color-level',page==='custom-colors');overlay.querySelectorAll('.personalize-page').forEach(el=>el.classList.toggle('active',el.dataset.page===page));overlay.querySelectorAll('.personalize-tab').forEach(el=>el.classList.toggle('active',el.dataset.personalizePage===page));const activeStyle=menuStyles.find(x=>x.id===pendingStyle);title.textContent=page==='motions'?((activeStyle&&activeStyle.name)||'菜单样式')+' · 选择动效':page==='custom-colors'?'0 · 自选色系':'个性化'}
+  function showPage(page){if(page==='custom-colors'){draftCustom={...committedCustom};delete wheelDrafts.day;delete wheelDrafts.night;editingCustomTarget='day';requestAnimationFrame(()=>{syncWheelUI();previewDraft()})}else if(sheet.classList.contains('custom-color-level'))restoreCommittedAccent();sheet.classList.toggle('motion-level',page==='motions');sheet.classList.toggle('custom-color-level',page==='custom-colors');overlay.querySelectorAll('.personalize-page').forEach(el=>el.classList.toggle('active',el.dataset.page===page));overlay.querySelectorAll('.personalize-tab').forEach(el=>el.classList.toggle('active',el.dataset.personalizePage===page));const activeStyle=menuStyles.find(x=>x.id===pendingStyle);title.textContent=page==='motions'?((activeStyle&&activeStyle.name)||'菜单样式')+' · 选择动效':page==='custom-colors'?'0 · 自选色系':'个性化'}
   function openPicker(){oldOverflow=document.body.style.overflow;document.body.style.overflow='hidden';overlay.classList.add('open');overlay.setAttribute('aria-hidden','false');showPage('colors')}
   function closePicker(){if(sheet.classList.contains('custom-color-level'))restoreCommittedAccent();overlay.classList.remove('open');overlay.setAttribute('aria-hidden','true');document.body.style.overflow=oldOverflow;sheet.classList.remove('motion-level','custom-color-level');openBtn.focus()}
   customApply.addEventListener('click',()=>{committedCustom={day:draftCustom.day,night:draftCustom.night};cwmStorage.setItem(CUSTOM_ACCENT_KEY,JSON.stringify({...committedCustom,textDay:readableAccent(committedCustom.day,false),textNight:readableAccent(committedCustom.night,true),fgDay:onAccent(committedCustom.day),fgNight:onAccent(committedCustom.night)}));cwmStorage.setItem('cwm-accent-v1','0');renderPaletteOptions();selectedAccent='0';applyAccent('0',false);showPage('colors');notify('已应用 0 · 自选色系')});
@@ -6571,7 +6662,7 @@ select.addEventListener('focus',load);select.addEventListener('pointerdown',load
           const label=bar.querySelector('.u-avail');
           let abis=[];
           try{
-            const profile=JSON.parse(window.CwmAndroid.getDeviceProfile());
+            const profile=(typeof _realDeviceProfile!=='undefined'&&_realDeviceProfile)||JSON.parse(window.CwmAndroid.getDeviceProfile());
             abis=String(profile.supported_abis||'').split(',').map(name=>name.trim()).filter(Boolean);
           }catch(e){}
           if(label)label.textContent=!hasInstallPackage(j,false,abis)?'新版仅支持 ARM64':
@@ -6850,7 +6941,8 @@ window.cwmDismissTopOverlay=function(){
   document.querySelectorAll('[data-copy]').forEach(function(btn){
     btn.addEventListener('click',function(){
       var el=document.getElementById(btn.getAttribute('data-copy'));
-      var text=el?el.textContent.trim():'';
+      var choice=el&&el.querySelector('select');
+      var text=choice?choice.value:el?el.textContent.trim():'';
       if(!/^https?:/.test(text))return;
       if(navigator.clipboard&&navigator.clipboard.writeText){
         navigator.clipboard.writeText(text).then(function(){toast('已复制 '+text)}).catch(function(){toast('复制失败')});
@@ -6991,15 +7083,17 @@ window.cwmDismissTopOverlay=function(){
   var IDS=[['export-options-menu','open'],['firstrun-overlay','open'],['settings-overlay','open'],['cover-viewer','show'],['chap-modal','show'],['dl-sheet','show'],['accent-picker-overlay','open'],['cfm-mask','show']];
   var last=null;
   function sync(){
-    var any=false;
+    var open=[];
     for(var i=0;i<IDS.length;i++){
       var el=document.getElementById(IDS[i][0]);
-      if(el&&el.classList.contains(IDS[i][1])){any=true;break;}
+      if(el&&el.classList.contains(IDS[i][1]))open.push(IDS[i][0]);
     }
-    if(any===last)return;
-    last=any;
+    // 原生返回时先清空标记。顶层关闭后，即使下层仍开着也要再报一次。
+    var active=open.join(',');
+    if(active===last)return;
+    last=active;
     try{
-      if(window.CwmAndroid&&typeof window.CwmAndroid.setOverlayOpen==='function')window.CwmAndroid.setOverlayOpen(any);
+      if(window.CwmAndroid&&typeof window.CwmAndroid.setOverlayOpen==='function')window.CwmAndroid.setOverlayOpen(open.length>0);
     }catch(e){}
   }
   window.cwmSyncOverlayFlag=sync;

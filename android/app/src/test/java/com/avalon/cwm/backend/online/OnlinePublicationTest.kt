@@ -1,7 +1,10 @@
 package com.avalon.cwm.backend.online
 
 import com.avalon.cwm.backend.core.Book
+import com.avalon.cwm.backend.core.Chapter
 import com.avalon.cwm.backend.core.ChapterAccess
+import com.avalon.cwm.backend.core.Division
+import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.export.BookPublication
 import com.avalon.cwm.backend.export.EpubChapters
@@ -227,5 +230,97 @@ class OnlinePublicationTest {
             assertTrue(xml, xml.contains("例子 &lt;br&gt; &amp; &lt;b&gt;"))
             assertTrue(xml, xml.contains("换行 &amp;lt;"))
         }
+    }
+
+    @Test fun missingOrReplacedAuthorNoteImageRequiresFreshChapterEvenWithUsableText() {
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        val body = "正文\n\n\n——作者的话——\n\n附图 <img src='note'>"
+        writeChapterCache(cache, "1", "Heading", body)
+        fun usable() = reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample"))
+        assertEquals(1, assemble(body).missingImages)
+        assertNull(usable())
+        images["note"] = com.avalon.cwm.validPng()
+        assertEquals(0, assemble(body).missingImages)
+        assertEquals(body, usable()?.second)
+        val page = paths.imageCache.resolve("Sample/img_0.png")
+        page.writeBytes(com.avalon.cwm.validGif())
+        assertNull(usable())
+        assertTrue(page.delete())
+        assertNull(usable())
+    }
+
+    @Test fun retryOfFailedPureImageRefreshCannotSilentlyUseTheOldPage() {
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        val old = "<img src='old'>"
+        val new = "<img src='new'>"
+        images["old"] = com.avalon.cwm.validPng()
+        assemble(old)
+        val before = epub.readBytes()
+        assertThrows(IllegalStateException::class.java) { assemble(new) }
+        assertArrayEquals(before, epub.readBytes())
+        assertEquals(old, readChapterCache(cache, "1")?.second)
+        assertNull(reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample")))
+        images["new"] = com.avalon.cwm.validGif()
+        assemble(new)
+        assertEquals(new, reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample"))?.second)
+    }
+
+    @Test fun pagesAreProtectedPerChapterEvenWhenUrlsRepeatOrNewChaptersAddImages() {
+        images["A"] = com.avalon.cwm.validPng()
+        images["B"] = com.avalon.cwm.validGif()
+        val a = "<img src='A'>"
+        val b = "<img src='B'>"
+        assemble(a + a)
+        assertEquals(mapOf("1" to 2), EpubChapters.local(paths.output, "Sample")!!.pageCounts)
+        val old = epub.readBytes()
+        assertThrows(IllegalStateException::class.java) { assemble(a, b) }
+        assertArrayEquals(old, epub.readBytes())
+        assemble(a + b, "新增")
+        assertEquals(mapOf("1" to 2), EpubChapters.read(epub)!!.pageCounts)
+    }
+
+    @Test fun legacyLocalRevisionRejectsStaleOnlineTextAcrossNamesAndLastFormatRemoval() {
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        writeChapterCache(cache, "1", "Heading", "old")
+        writeChapterCache(cache, "2", "Heading", "unpublished")
+        val local = Chapter(1, "Heading", content = "revision")
+        val book = Book(10, "Sample", divisions = mutableListOf(Division(1, "Vol", chapters = mutableListOf(local))))
+        val digests = mapOf("1" to FileTools.chapterDigest("10", "1", "", local.content))
+        BookPublication.write(paths, "Sample", cacheDigests = digests) { text, archive, parts, _ ->
+            text.writeText(local.content)
+            parts.resolve("Heading.txt").writeText(local.content)
+            EpubWriter(WebContentClient()).write(book, archive)
+        }
+        // Simulate an upgrade with the former per-stem index only.
+        assertTrue(paths.stateFile(".chapter-revisions-10.json").delete())
+        assertNull(reusableChapter(cache, row, EpubChapters.local(paths.output, "New title")))
+        val repo = OutputRepository(paths, OutputSettingsRepository(paths), { false }, {})
+        try {
+            repo.deleteOutputs(listOf(epub.name, txt.name))
+            assertFalse(epub.exists() || txt.exists())
+            assertEquals("old", readChapterCache(cache, "1")?.second)
+            assertNull(reusableChapter(cache, row, EpubChapters.local(paths.output, "Sample_节选1")))
+            assertEquals("unpublished", reusableChapter(cache, row.copy(chapterId = "2"), null)?.second)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun aLaterPublicationWinsOverAnExcerptAlreadyPreparedFromOlderCache() {
+        assemble("first")
+        val hash = FileTools.chapterDigest("10", "1", "Heading", "first")
+        val book = Book(10, "Sample", divisions = mutableListOf(Division(1, "Vol",
+            chapters = mutableListOf(Chapter(1, "Heading", content = "first")))))
+        assertThrows(IllegalStateException::class.java) {
+            BookPublication.write(paths, "Excerpt", online = true, cacheDigests = mapOf("1" to hash),
+                reusedIds = setOf("1")) { text, archive, parts, _ ->
+                text.writeText("first")
+                parts.resolve("Heading.txt").writeText("first")
+                EpubWriter(WebContentClient()).write(book, archive)
+                assemble("later")
+            }
+        }
+        assertFalse(paths.output.resolve("Excerpt.epub").exists())
+        assertTrue(txt.readText().contains("later"))
     }
 }

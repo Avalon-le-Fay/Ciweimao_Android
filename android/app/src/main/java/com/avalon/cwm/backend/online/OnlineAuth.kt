@@ -79,6 +79,7 @@ object CiweimaoAuth {
         val name = loginName.trim()
         require(name.isNotBlank()) { "请填写手机号或邮箱" }
         require(config.isLatest) { "忘记密码仅支持 2.9.366 协议" }
+        if (!name.contains("@")) normalizeLatestPhoneNumber(name)
         return PasswordResetSessions.sendOnce(name, config) {
             sendResetCode(name, config, requireCurrent)
         }
@@ -98,7 +99,9 @@ object CiweimaoAuth {
             if (name.contains("@")) put("email", name) else put("phone_num", normalizeLatestPhoneNumber(name))
         }
         requireCurrent(config.loginRevision)
-        return postLatest("signup/send_verify_code", params, config).also { requireCurrent(config.loginRevision) }
+        return PasswordResetSessions.dispatch(name, config) {
+            postLatest("signup/send_verify_code", params, config).also { requireCurrent(config.loginRevision) }
+        }
     }
 
     /** One transient pre-login identity shared by send-code and modify-password. */
@@ -324,6 +327,9 @@ internal sealed class PasswordChange {
     class Changed(val identity: JSONObject?) : PasswordChange()
 }
 
+internal class ResetSendUnconfirmed(cause: Exception) :
+    CiweimaoException("发送结果未确认，请先检查验证码，稍后再试", cause)
+
 /** One reset per login revision, name and app version. Never rotate the pre-login
  * account just because a device-profile field changed between the two steps. */
 internal object PasswordResetSessions {
@@ -333,11 +339,34 @@ internal object PasswordResetSessions {
     private const val TTL_MILLIS = 30L * 60L * 1000L
     private val sending = mutableSetOf<Triple<String, String, String>>()
     private const val MAX_ENTRIES = 16
+    private val nextSend = mutableMapOf<Triple<String, String, String>, Long>()
+
+    // Only a dispatched request can start the cooldown. Transport and device
+    // settings do not change the target or create a new reset session.
+    fun dispatch(name: String, config: CiweimaoClientConfig, send: () -> Unit): JSONObject {
+        val id = key(name, config)
+        val failure = try {
+            send()
+            null
+        } catch (error: Exception) {
+            if (error is CiweimaoApiException && error.explicitRejection) throw error
+            error
+        }
+        synchronized(this) { nextSend[id] = System.nanoTime() + 60_000_000_000L }
+        if (failure != null) throw ResetSendUnconfirmed(failure)
+        return JSONObject().put("ok", true)
+    }
 
     fun sendOnce(name: String, config: CiweimaoClientConfig, send: () -> JSONObject): JSONObject {
         val id = key(name, config)
         synchronized(this) {
             require(entries[id]?.submitting != true) { "正在提交密码修改，请稍候" }
+            val now = System.nanoTime()
+            nextSend.entries.removeAll { it.value - now <= 0 }
+            nextSend[id]?.let { until ->
+                return JSONObject().put("ok", false).put("error", "请等待验证码发送冷却结束")
+                    .put("retry_after_seconds", 1 + (until - now - 1) / 1_000_000_000L)
+            }
             require(sending.add(id)) { "验证码正在发送，请稍候" }
         }
         return try {
@@ -419,5 +448,5 @@ internal object PasswordResetSessions {
         }
     }
 
-    @Synchronized fun clear() { entries.clear() }
+    @Synchronized fun clear() { entries.clear(); nextSend.clear() }
 }

@@ -1437,3 +1437,214 @@ test('clearing the task sheet sends only IDs already rendered in a terminal stat
   await click({target:{closest:id=>id==='#dl-sheet-clear'}});
   assert.deepEqual(calls,[{task_ids:['T']}]);
 });
+
+test('single-file saves replace the previous report with the actual name without touching a selection',()=>{
+  const ctx=setup(output+reportOutput+source('window.cwmNativeDownloadResult=', 'const nativeDirButton='),{
+    nativeDownload:{id:'pending'},outSel:new Set(['A.txt']),loadNativeDownloadDirectory(){}
+  });
+  ctx.showExportReport('old',{saved_names:['A-1.txt']},true);
+  const reply=ctx.window.cwmNativeDownloadResult;
+  assert.equal(reply({batch:false,type:'completed',files:['A-2.txt'],directory:'Books',clear_selection:true}),true);
+  assert.match(ctx.messages.at(-1),/A-2\.txt/);
+  assert.equal(ctx.$('#save-report-body').textContent,'已保存\n• A-2.txt');
+  assert.deepEqual([...ctx.outSel],['A.txt']);
+  assert.equal(ctx.nativeDownload.id,'pending');
+  assert.equal(reply({batch:true,type:'completed',files:['A-3.txt'],request_id:'unrelated'}),false);
+  assert.equal(ctx.$('#save-report-body').textContent,'已保存\n• A-2.txt');
+});
+
+test('a successful but late acknowledgement connects the reopened picker to the actual task result',async()=>{
+  let acknowledge,dialog,posts=0;
+  const task={task_id:'late',book_id:'1',status:'done',message:'done',
+    result:{got:1,locked:1,failed:1,pending:0,missing_images:2}};
+  const ctx=taskPage({
+    _chapModalBid:'1',_chapSeq:2,_chapModalName:'A',_chapSelectionData:{login_revision:'r1'},
+    closeChapModal(){assert.fail('reopened selection');},
+    fetchJsonWithTimeout:async(url,o)=>{
+      posts++;
+      task.request_id=JSON.parse(o.body).request_id;
+      return new Promise(resolve=>{acknowledge=()=>resolve({ok:true,task_id:task.task_id,request_id:task.request_id});});
+    },
+    pollApi:async()=>({running:false,tasks:[task]}),logTaskOnce:()=>false,
+    loadOutputsFromLegacyState:async()=>{},confirmDialog:async opts=>{dialog=opts;return false;}
+  });
+  vm.runInContext(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),ctx);
+  ctx.$('#chap-list').querySelectorAll=()=>['11','12','13'].map(chapterId=>({dataset:{chapterId}}));
+  const button=ctx.$('#chap-modal-ok');
+  const started=button.onclick();ctx._chapSeq++;acknowledge();
+  await started;await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(button.disabled,false);
+  assert.equal(button.textContent,'重新下载');
+  assert.match(ctx.$('#chap-feedback').textContent,/完成 1 章.*未购 1.*失败 1.*缺少插图 2/);
+  await button.onclick();
+  assert.match(dialog.message,/未购 1.*失败 1/);
+  assert.equal(posts,1);
+  assert.match(ctx.selectionOutcome({status:'done',message:'完成: 1 章\n未购 1 + 失败 1'}),/失败 1/);
+});
+
+test('clearing a recovered task elsewhere enables a confirmed retry only after a fresh successful poll',async()=>{
+  let accepted,dialog,posts=0,confirm=false;
+  const ctx=setup(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
+    _chapModalBid:'1',_chapSeq:7,_chapModalName:'A',loginRevision:'A',_chapSelectionData:{login_revision:'A'},
+    closeChapModal(){},onlineDownload:async(b,c,n,ids,callback)=>{posts++;accepted=callback;},
+    confirmDialog:async opts=>{dialog=opts;return confirm;}
+  });
+  ctx.$('#chap-list').querySelectorAll=()=>[{dataset:{chapterId:'11'}}];
+  const button=ctx.$('#chap-modal-ok');
+  await button.onclick();ctx._chapSeq++;
+  accepted({task_id:'T',status:'running'});
+  ctx.showRecoveredSelection([],new Set());
+  assert.equal(button.disabled,true);
+  ctx.showRecoveredSelection([]);
+  assert.equal(button.disabled,false);
+  assert.match(ctx.$('#chap-feedback').textContent,/核对下载历史和成品/);
+  ctx._chapSeq++;ctx.showRecoveredSelection();
+  await button.onclick();
+  assert.match(dialog.message,/找不到原任务/);assert.equal(posts,1);
+  confirm=true;await button.onclick();
+  assert.equal(posts,2);
+});
+
+test('reset code distinguishes an explicit rejection from lost replies and server cooldowns',async()=>{
+  for(const [label,reply,expected,seconds] of [
+    ['validation',{status:400,data:{ok:false,error:'invalid input'}},/invalid input/,0],
+    ['ambiguous',{status:400,data:{ok:false,error:'failed',send_uncertain:true}},/未确认/,60],
+    ['network',{status:500,data:{ok:false,error:'offline'}},/未确认/,60],
+    ['cooldown',{ok:false,error:'wait',retry_after_seconds:8},/wait/,8],
+    ['normal',{ok:true},/已发送/,60]
+  ]){
+    const ctx=loginPage({authApi:async()=>{if(reply.status)throw reply;return reply;}});
+    ctx.resetPanel(true);
+    const button=ctx.$('#btn-reset-code');
+    await button.onclick();
+    assert.match(ctx.messages.at(-1),expected,label);
+    assert.equal(button.disabled,!!seconds,label);
+    if(seconds)assert.equal(button.textContent,seconds+'s',label);
+  }
+});
+
+test('changing transport or device settings cannot reset a pending send or its cooldown',async()=>{
+  const sends=[];let release,mode='compat';
+  const ctx=loginPage({
+    selectedDeviceContext:()=>({device_mode:mode}),
+    authApi:async(url,options)=>{sends.push(JSON.parse(options.body));return new Promise(resolve=>{release=resolve;});}
+  });
+  ctx.resetPanel(true);
+  const button=ctx.$('#btn-reset-code');
+  const first=button.onclick();
+  ctx.$('#on-transport').value='okhttp';ctx.invalidateVerificationInputs();
+  assert.equal(button.disabled,true);
+  await button.onclick();assert.equal(sends.length,1);
+  release({ok:true});await first;
+  mode='real';ctx.invalidateVerificationInputs();
+  assert.equal(button.disabled,true);await button.onclick();assert.equal(sends.length,1);
+  ctx.$('#reset-name').value='second';ctx.$('#reset-name').events.input();
+  assert.equal(button.disabled,false);
+  const second=button.onclick();
+  assert.equal(sends[1].transport_backend,'okhttp');
+  assert.equal(sends[1].device_mode,'real');
+  release({ok:true});await second;
+});
+
+test('a later finish sorts first even after 30 newer submissions finish earlier',()=>{
+  let saved;
+  const ctx=setup(source('function _downloadTaskKey(', 'async function syncCompletedOutputs(')+
+    source('const _loggedTaskKeys=', 'function formatResultText('),{
+      localStorage:{getItem:key=>key==='cwm-dllog'?saved:null,setItem:(key,value)=>{saved=value;}}
+    });
+  const waiting=Array.from({length:30},(_,i)=>({task_id:'queued'+i,ts:i+15,finished_at:60,status:'error'}));
+  ctx.logTaskOnce(waiting);
+  ctx.logTaskOnce([{task_id:'first',ts:10,finished_at:61,status:'done'},...waiting]);
+  const rows=JSON.parse(saved);
+  assert.equal(rows.length,30);assert.equal(rows[0].key,'first');assert.equal(rows[0].t,61000);
+  assert.equal(rows[1].key,'queued29');
+});
+
+test('the address selector copies a single selected LAN URL and survives address refresh',async()=>{
+  const addresses=['http://192.0.2.1:8080','http://198.51.100.1:8080'],copies=[];
+  let copy,select;
+  const ctx=setup(source('let networkRequestId=', 'const _optionalScripts=')+
+    source('  /* 复制地址 */','  /* 底部检查更新 */'),{
+    navigator:{clipboard:{writeText:async text=>copies.push(text)}},
+    document:{
+      querySelectorAll:()=>[{getAttribute:()=>'network-lan-url',addEventListener:(event,fn)=>{copy=fn;}}],
+      getElementById:()=>ctx.$('#network-lan-url'),
+      createElement:tag=>tag==='select'?{setAttribute(){},appendChild(o){if(!this.value)this.value=o.value;}}:{}
+    },
+    pollApi:async()=>({lan_enabled:true,lan_requested:true,lan_urls:addresses}),location:{origin:'http://localhost'}
+  });
+  const lan=ctx.$('#network-lan-url');
+  lan.querySelector=()=>select;lan.appendChild=node=>{select=node;};
+  await ctx.loadNetworkAddresses();
+  copy();select.value=addresses[1];await ctx.loadNetworkAddresses();copy();
+  assert.deepEqual(copies,addresses);
+});
+
+test('compatibility mode displays the local model while keeping it out of the login payload',()=>{
+  assert.match(html,/本机读取设备信息.*在线请求不发送本机型号/);
+  const mode={value:'compat'};
+  const ctx=setup(source('const DEVICE_MODE_STORAGE_KEY=', 'const TRANSPORT_STORAGE_KEY='),{
+    loginRevision:'A',window:{CwmAndroid:{getDeviceProfile:()=>JSON.stringify({
+      device_manufacturer:'Maker',device_model:'Model',android_version:'17',sdk_int:37
+    })}},document:{querySelector:()=>mode}
+  });
+  ctx.updateDeviceModeStatus();
+  assert.match(ctx.$('#online-device-status').textContent,/Maker Model/);
+  assert.deepEqual(Object.keys(ctx.authPayload({}).device_profile),[]);
+  mode.value='real';
+  assert.equal(ctx.authPayload({}).device_profile.device_model,'Model');
+});
+
+test('closing a nested dialog re-announces the remaining overlay to Android',()=>{
+  const open=new Set(),flags=[];
+  const ctx=setup(source('/* ===== 浮层状态同步给原生','</script>'),{
+    window:{CwmAndroid:{setOverlayOpen:value=>flags.push(value)}},
+    document:{getElementById:id=>({classList:{contains:()=>open.has(id)}})}
+  });
+  const sync=ctx.window.cwmSyncOverlayFlag;
+  open.add('chap-modal');sync();
+  open.add('cfm-mask');sync();
+  open.delete('cfm-mask');sync();sync();
+  open.delete('chap-modal');sync();
+  assert.deepEqual(flags,[true,true,true,false]);
+});
+
+test('custom day and night colors preserve hue, saturation and precise brightness through black',()=>{
+  const changes={},range={addEventListener:(type,handler)=>{changes[type]=handler;}};
+  const ctx=setup(source('  const DEFAULT_CUSTOM=', '  function hexToRgb(')+
+    source('  const wheelDrafts=', '  hexInput.addEventListener('),{
+      draftCustom:{day:'#168AF4',night:'#742ABA'},editingCustomTarget:'day',wheelState:null,
+      wheel:{style:{setProperty(){}},setAttribute(){},addEventListener(){}},wheelThumb:{style:{}},
+      valueRange:range,hexInput:{},document:{querySelectorAll:()=>[]},
+      updateCustomPreviews(){},setAccentVars(){},customPalette:()=>({})
+    });
+  ctx.syncWheelUI();
+  const day=range.value;
+  range.value=1;changes.input();
+  range.value=0;changes.input();
+  assert.equal(ctx.hexInput.value,'#000000');
+  ctx.editingCustomTarget='night';ctx.syncWheelUI();
+  const night=range.value;
+  range.value=0;changes.input();
+  ctx.editingCustomTarget='day';ctx.syncWheelUI();
+  range.value=day;changes.input();assert.equal(ctx.hexInput.value,'#168AF4');
+  ctx.editingCustomTarget='night';ctx.syncWheelUI();
+  range.value=night;changes.input();assert.equal(ctx.hexInput.value,'#742ABA');
+});
+
+test('the cache page reports database backups and explains quarantined resume files before and after removal',async()=>{
+  let dialog;
+  const ctx=setup(sourceDetails+source('function showImportResult(', "$('#btn-refresh').onclick=")+
+    source("$('#btn-local-delete').onclick=", "$('#btn-manual-go').onclick="),{
+    selected:new Set(['1']),cacheRevision:'A',cacheSourceDelete:false,stateRequestId:0,
+    confirmDialog:async opts=>{dialog=opts;return true;},applyLocalLists(){},
+    api:async()=>({ok:true,deleted:['1'],encrypted_chapters:2,keys:0,database_unavailable:true,
+      removed_resume_chapters:2,resume_backup:'/backup/1'})
+  });
+  ctx.showImportResult({database_backup:'/old/db'},'导入成功');
+  assert.match(ctx.$('#cache-db-backup').textContent,/已备份至 \/old\/db/);
+  assert.equal(ctx.$('#cache-db-backup').hidden,false);
+  await ctx.$('#btn-local-delete').onclick();
+  assert.match(dialog.messageHtml,/续传正文将移至内部备份/);
+  assert.match(ctx.$('#cache-delete-result').textContent,/已隔离 2 份续传正文.*\/backup\/1.*原库和密钥已保留/);
+});

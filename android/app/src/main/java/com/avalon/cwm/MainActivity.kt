@@ -795,9 +795,10 @@ class MainActivity : AppCompatActivity() {
             fun notifyPreviousPage() {
                 if (destroyed || isFinishing) return
                 val text = previousDownloadMessage(payload) ?: return
-                if ((payload.optJSONArray("saved_names")?.length() ?: 0) > 0) {
+                val title = previousDownloadDialogTitle(payload)
+                if (title != null) {
                     val dialog = AlertDialog.Builder(this)
-                        .setTitle("部分文件未保存")
+                        .setTitle(title)
                         .setMessage(text)
                         .setPositiveButton("知道了", null)
                         .create()

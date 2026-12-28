@@ -159,8 +159,25 @@ class CacheRevisionTest {
         assertEquals(0, calls)
         assertEquals("split", repo.sourceMode())
         mode.writeText("root_split")
+        assertThrows(IllegalArgumentException::class.java) { refresh() }
+        assertEquals(0, calls)
+        val actual = JSONObject().put("database", root.resolve("novelCiwei").path)
+            .put("books", root.resolve("booksnew").path).put("keys", root.resolve("Y2hlcy").path)
+        paths.stateFile(".cache_source_paths").writeText(JSONObject().put("read_paths", actual).toString())
         refresh()
         assertEquals(1, calls)
+        val other = JSONObject(actual.toString()).put("database", root.resolve("novelCiwei.db").path)
+        val stage = temp.newFolder()
+        stage.resolve("novelCiwei").writeText("staged")
+        stage.resolve("booksnew").mkdir()
+        stage.resolve("Y2hlcy8").mkdir()
+        val failure = assertThrows(IllegalArgumentException::class.java) {
+            repo.importSplit(stage.path, stage.path, stage.path, sourceMode = "root_split",
+                rootResolved = other, refreshing = true)
+        }
+        assertTrue(failure.message!!.contains("路径"))
+        assertFalse(paths.database.exists())
+        assertFalse(repo.snapshot().deleteSource)
     }
 
     @Test fun refreshingAnInferredSourceDoesNotAuthorizeDeletingFromIt() {

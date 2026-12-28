@@ -106,22 +106,37 @@ internal class NativeDownloadState : ViewModel() {
 }
 
 internal fun previousDownloadMessage(payload: JSONObject): String? {
-    val partial = (payload.optJSONArray("saved_names")?.length() ?: 0) > 0
     fun summary(key: String, label: String): String {
         val names = payload.optJSONArray(key) ?: return ""
         if (names.length() == 0) return ""
-        if (!partial) return "$label ${names.length()} 个，"
         return buildString {
-            append(label).append(" ").append(names.length()).append(" 个\n")
-            for (i in 0 until names.length()) append(names.optString(i)).append('\n')
-            append('\n')
+            append(label).append(" ").append(names.length()).append(" 个")
+            for (i in 0 until names.length()) append('\n').append(names.optString(i))
         }
     }
+    val saved = summary(if (payload.has("files")) "files" else "saved_names", "已保存")
+    val sections = when (payload.optString("type")) {
+        "completed" -> listOf(
+            "已保存到 " + payload.optString("directory", "所选目录"),
+            saved,
+            summary("optional_missing", "缺失的附加目录"),
+        )
+        "error" -> listOf(saved, summary("failed_names", "未保存"), payload.optString("error", "保存失败"))
+        else -> return null
+    }
+    return sections.filter(String::isNotBlank).joinToString("\n\n")
+}
+
+// Detail lists are too long for a toast. Keep them pending until the dialog is dismissed.
+internal fun previousDownloadDialogTitle(payload: JSONObject): String? {
+    fun has(key: String) = (payload.optJSONArray(key)?.length() ?: 0) > 0
     return when (payload.optString("type")) {
-        "completed" -> if ((payload.optJSONArray("optional_missing")?.length() ?: 0) > 0)
-            "已保存，部分附加目录缺失" else "已保存到 " + payload.optString("directory", "所选目录")
-        "error" -> summary(if (payload.has("files")) "files" else "saved_names", "已保存") + summary("failed_names", "未保存") +
-            payload.optString("error", "保存失败")
+        "completed" -> "文件保存结果"
+        "error" -> when {
+            has("files") || has("saved_names") -> "部分文件未保存"
+            has("failed_names") -> "文件未保存"
+            else -> null
+        }
         else -> null
     }
 }

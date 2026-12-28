@@ -3,6 +3,8 @@ package com.avalon.cwm
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.URL
 
 class NativeDownloadStateTest {
     private val batch = PendingNativeDownload(
@@ -62,6 +64,92 @@ class NativeDownloadStateTest {
         assertTrue(message.contains("A-1.txt"))
         assertTrue(message.contains("B.txt"))
         assertFalse(message.contains("A.txt"))
+        assertEquals("部分文件未保存", previousDownloadDialogTitle(event))
+    }
+
+    @Test fun completedSavesListActualNamesAndEveryMissingDirectoryAfterRecreation() {
+        for (request in listOf(batch, PendingNativeDownload(url = "/download/A.txt"))) {
+            val event = request.event("completed").put("directory", "Books")
+            val filename = if (request === batch) "cwm-outputs-2.zip" else "A-1.txt"
+            event.put("files", org.json.JSONArray(listOf(filename)))
+            if (request === batch) event.put("optional_missing", org.json.JSONArray(listOf("图片/一", "逐章目录/二")))
+
+            val state = NativeDownloadState()
+            state.dispatch(event)
+            state.listen {
+                val message = requireNotNull(previousDownloadMessage(it))
+                assertEquals("文件保存结果", previousDownloadDialogTitle(it))
+                assertTrue(message.contains(filename))
+                assertTrue(message.contains("Books"))
+                if (request === batch) {
+                    assertTrue(message.contains("图片/一"))
+                    assertTrue(message.contains("逐章目录/二"))
+                }
+            }
+            state.detach()
+            var count = 0
+            state.listen { count++; state.displayed(it) }
+            state.detach()
+            state.listen { fail("already acknowledged") }
+            assertEquals(1, count)
+        }
+    }
+
+    @Test fun failedSaveDetailsAreNotLostWhenNoneWereWritten() {
+        val event = batch.event("error").put("error", "目录不可写")
+            .put("failed_names", org.json.JSONArray(listOf("C++.txt", "A B.epub")))
+        assertEquals("文件未保存", previousDownloadDialogTitle(event))
+        val message = requireNotNull(previousDownloadMessage(event))
+        for (value in listOf("C++.txt", "A B.epub", "目录不可写")) assertTrue(message.contains(value))
+        assertNull(previousDownloadMessage(batch.event("started")))
+    }
+
+    private class Response(private val status: Int, private val length: String? = "3", private val body: String = "abc") :
+        HttpURLConnection(URL("http://127.0.0.1:8080/download/A.txt")) {
+        var closed = false
+        override fun connect() = error("Offline test")
+        override fun disconnect() { closed = true }
+        override fun usingProxy() = false
+        override fun getResponseCode() = status
+        override fun getHeaderField(name: String?) = if (name == "Content-Length") length else null
+        override fun getInputStream() = body.byteInputStream()
+        override fun getErrorStream() = """{"error":"成品已变化"}""".byteInputStream()
+    }
+
+    @Test fun missingChangedOrEmptyResponsesNeverStartDocumentCreation() {
+        for (status in listOf(404, 409, 302, 500, 200)) {
+            val connection = Response(status, "0")
+            val failure = assertThrows(IllegalStateException::class.java) {
+                withDownloadResponse(connection, "A.txt") { _, _ -> fail("document must not be created") }
+            }
+            if (status == 409 || status == 404) assertEquals("A.txt：成品已变化", failure.message)
+            assertTrue(connection.closed)
+        }
+        for (length in listOf(null, "3")) {
+            val connection = Response(200, length, "")
+            assertThrows(IllegalStateException::class.java) {
+                withDownloadResponse(connection, "A.txt") { _, _ -> fail("body missing") }
+            }
+            assertTrue(connection.closed)
+        }
+    }
+
+    @Test fun successfulResponsePassesLengthAndClosesEvenIfStorageFails() {
+        val connection = Response(200)
+        val saved = withDownloadResponse(connection, "A.txt") { input, length ->
+            assertEquals(3L, length)
+            input.readBytes().decodeToString()
+        }
+        assertEquals("abc", saved)
+        assertTrue(connection.closed)
+        val unknown = Response(200, null)
+        assertThrows(IllegalStateException::class.java) {
+            withDownloadResponse(unknown, "A.txt") { _, length ->
+                assertNull(length)
+                error("无法写入")
+            }
+        }
+        assertTrue(unknown.closed)
     }
 
     @Test fun postsToAnOldWindowAreRetriedUntilDisplayedAndThenDeduplicated() {

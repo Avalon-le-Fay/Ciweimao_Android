@@ -1,6 +1,7 @@
 package com.avalon.cwm
 
 import android.content.Context
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -20,6 +21,7 @@ class RootCacheImporter {
         val databasePath: String,
         val booksPath: String,
         val keysPath: String,
+        val sourcePaths: JSONObject? = null,
     )
 
     interface Callback {
@@ -91,13 +93,14 @@ class RootCacheImporter {
                     error("Root 复制未返回完成标记")
                 }
 
-                sessions[token] = stageDir
                 val session = Session(
                     token = token,
                     databasePath = File(stageDir, "database").absolutePath,
                     booksPath = stagedBooks.absolutePath,
                     keysPath = stagedKeys.absolutePath,
+                    sourcePaths = readRootSourcePaths(File(stageDir, "source-paths")),
                 )
+                sessions[token] = stageDir
                 stageDir = null // The HTTP handler owns cleanup after receiving the token.
                 busyReleased = true
                 busy.set(false)
@@ -197,6 +200,7 @@ class RootCacheImporter {
         done
         cp -R "${'$'}BOOKS_SOURCE/." "${'$'}STAGE/booksnew/"
         cp -R "${'$'}KEYS_SOURCE/." "${'$'}STAGE/Y2hlcy8/"
+        printf '%s\n' "${'$'}DB_SOURCE" "${'$'}BOOKS_SOURCE" "${'$'}KEYS_SOURCE" > "${'$'}STAGE/source-paths"
 
         chown -R $appUid:$appUid "${'$'}STAGE"
         chmod -R 700 "${'$'}STAGE"
@@ -340,6 +344,14 @@ class RootCacheImporter {
         }
         return message.ifBlank { "Root 导入失败：${error.javaClass.simpleName}" }.take(2_500)
     }
+}
+
+// Each input is either an explicit path or a parent. Keep the actual candidates
+// selected by the copier, independent of the private, short-lived staging path.
+internal fun readRootSourcePaths(file: File): JSONObject {
+    val paths = file.readLines()
+    require(paths.size == 3 && paths.all { it.startsWith('/') && it.length > 1 }) { "Root 读取路径记录不完整" }
+    return JSONObject().put("database", paths[0]).put("books", paths[1]).put("keys", paths[2])
 }
 
 // Check the complete SQLite snapshot after the potentially long copy of the books.

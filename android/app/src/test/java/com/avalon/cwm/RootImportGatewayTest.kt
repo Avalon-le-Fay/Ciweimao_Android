@@ -45,6 +45,21 @@ class RootImportGatewayTest {
         assertTrue(released.isEmpty())
     }
 
+    @Test fun copyReplyCarriesTheOriginalCandidatesIndependentlyOfStagePaths() {
+        val paths = temp.newFile().apply { writeText("/a b/novelCiwei.db\n/c/booksnew\n/d/Y2hlcy\n") }
+        reply.onSuccess(session.copy(sourcePaths = readRootSourcePaths(paths)))
+        val response = JSONObject(reply.await(0))
+        assertEquals("db", response.getString("db_path"))
+        val actual = response.getJSONObject("read_paths")
+        assertEquals("/a b/novelCiwei.db", actual.getString("database"))
+        assertEquals("/c/booksnew", actual.getString("books"))
+        assertEquals("/d/Y2hlcy", actual.getString("keys"))
+        for (bad in listOf("", "/db\n/books", "/db\nrelative\n/keys", "/db\n/books\n/keys\n/unexpected")) {
+            paths.writeText(bad)
+            assertThrows(IllegalArgumentException::class.java) { readRootSourcePaths(paths) }
+        }
+    }
+
     @Test fun lateCopyIsReleasedWhenRequestTimesOut() {
         assertFalse(JSONObject(reply.await(0)).getBoolean("ok"))
         reply.onSuccess(session)

@@ -303,4 +303,40 @@ class LoginRecoveryTest {
         prepare("released")
         assertThrows(IllegalArgumentException::class.java) { prepare("overflow") }
     }
+
+    @Test fun resetCooldownSurvivesTransportChangesAndUncertainDispatches() {
+        val other = config.copy(transportBackend = CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE)
+        for (uncertain in listOf(false, true)) {
+            PasswordResetSessions.clear()
+            val result = runCatching {
+                PasswordResetSessions.sendOnce(login, config) {
+                    PasswordResetSessions.dispatch(login, config) {
+                        if (uncertain) throw IOException("lost")
+                        JSONObject().put("code", CIWEIMAO_OK_CODE)
+                    }
+                }
+            }
+            if (uncertain) assertTrue(result.exceptionOrNull() is ResetSendUnconfirmed)
+            else assertTrue(result.getOrThrow().getBoolean("ok"))
+            val reply = PasswordResetSessions.sendOnce(login, other) { error("second send") }
+            assertFalse(reply.getBoolean("ok"))
+            assertTrue(reply.getInt("retry_after_seconds") in 1..60)
+            PasswordResetSessions.sendOnce("other@example.invalid", other) { JSONObject() }
+        }
+    }
+
+    @Test fun explicitRejectionAndPreflightFailureDoNotClaimAResetCodeWasSent() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PasswordResetSessions.sendOnce(login, config) { throw IllegalArgumentException("bad input") }
+        }
+        assertThrows(CiweimaoApiException::class.java) {
+            PasswordResetSessions.sendOnce(login, config) {
+                PasswordResetSessions.dispatch(login, config) { throw CiweimaoApiException("200000", "拒绝") }
+            }
+        }
+        val reply = PasswordResetSessions.sendOnce(login, config) {
+            PasswordResetSessions.dispatch(login, config) { JSONObject().put("code", CIWEIMAO_OK_CODE) }
+        }
+        assertTrue(reply.getBoolean("ok"))
+    }
 }

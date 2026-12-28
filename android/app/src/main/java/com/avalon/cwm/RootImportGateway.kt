@@ -84,6 +84,7 @@ internal class RootImportReply(private val cleanup: (String) -> Unit) : RootCach
             .put("db_path", session.databasePath)
             .put("books_path", session.booksPath)
             .put("keys_path", session.keysPath)
+            .put("read_paths", session.sourcePaths)
             .toString()
         token = session.token
         done.countDown()
