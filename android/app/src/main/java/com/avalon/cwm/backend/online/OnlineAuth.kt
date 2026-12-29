@@ -344,7 +344,7 @@ internal object PasswordResetSessions {
     // Only a dispatched request can start the cooldown. Transport and device
     // settings do not change the target or create a new reset session.
     fun dispatch(name: String, config: CiweimaoClientConfig, send: () -> Unit): JSONObject {
-        val id = key(name, config)
+        val id = verificationTarget(name, config)
         val failure = try {
             send()
             null
@@ -358,7 +358,7 @@ internal object PasswordResetSessions {
     }
 
     fun sendOnce(name: String, config: CiweimaoClientConfig, send: () -> JSONObject): JSONObject {
-        val id = key(name, config)
+        val id = verificationTarget(name, config)
         synchronized(this) {
             require(entries[id]?.submitting != true) { "正在提交密码修改，请稍候" }
             val now = System.nanoTime()
@@ -376,17 +376,6 @@ internal object PasswordResetSessions {
         }
     }
 
-    private fun key(name: String, config: CiweimaoClientConfig): Triple<String, String, String> {
-        val target = name.trim()
-        val identity = if ('@' in target) target else try {
-            CiweimaoAuth.normalizeLatestPhoneNumber(target)
-        } catch (_: IllegalArgumentException) {
-            // Keep incomplete form inputs distinct. Dispatch validates the number.
-            target
-        }
-        return Triple(config.loginRevision, identity, config.appVersion)
-    }
-
     @Synchronized
     fun get(
         loginName: String,
@@ -401,7 +390,7 @@ internal object PasswordResetSessions {
         entries.entries.removeAll { (id, entry) ->
             !entry.submitting && (id.first != config.loginRevision || now - entry.used > TTL_MILLIS)
         }
-        val key = key(loginName, config)
+        val key = verificationTarget(loginName, config)
         entries[key]?.let {
             check(!it.submitting) { "正在提交密码修改，请稍候" }
             it.used = now
@@ -421,7 +410,7 @@ internal object PasswordResetSessions {
         name: String, config: CiweimaoClientConfig,
         dispatch: (CiweimaoAuth.PasswordResetSession) -> JSONObject,
     ): PasswordChange {
-        val key = key(name, config)
+        val key = verificationTarget(name, config)
         val entry = synchronized(this) {
             require(key !in sending) { "验证码正在发送，请稍候再提交" }
             val current = entries[key]

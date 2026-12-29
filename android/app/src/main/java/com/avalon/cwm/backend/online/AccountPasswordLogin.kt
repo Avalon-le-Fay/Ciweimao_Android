@@ -7,6 +7,7 @@ internal class AccountPasswordLogin(
     private val request: (String, Map<String, Any?>) -> JSONObject,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val session: AccountLoginSession = AccountLoginSession(),
+    private val secondaryCodes: SecondaryCodeSends = AccountLoginSessions.secondaryCodes,
 ) {
     private fun commonParameters(): LinkedHashMap<String, String> = config.baseParameters().apply {
         if (config.isLatest) putAll(session.common(config, request))
@@ -25,7 +26,7 @@ internal class AccountPasswordLogin(
 
     fun needVerifyCode(loginName: String): Boolean = verification(loginName) == LoginVerification.SECONDARY
 
-    fun sendCode(loginName: String, requireCurrent: (String) -> Unit) = session.sendOnce {
+    fun sendCode(loginName: String, requireCurrent: (String) -> Unit) = secondaryCodes.sendOnce(loginName, config) { dispatched ->
         requireCurrent(config.loginRevision)
         require(loginName.isNotBlank()) { "请填写账号" }
         if (verification(loginName) == LoginVerification.HUMAN) throw NeedHumanVerificationException()
@@ -37,16 +38,11 @@ internal class AccountPasswordLogin(
             put("timestamp", timestamp.toString())
             if (config.isLatest) put("hashvalue", LatestLoginCrypto.verificationHash(getValue("account"), timestamp))
         }
-        try {
-            requireCurrent(config.loginRevision)
-            val response = request("signup/send_verify_code", parameters)
-            requireCurrent(config.loginRevision)
-            if (config.isLatest) session.rememberCode(response)
-        } catch (error: CiweimaoApiException) {
-            val tip = if (error.code == "220008") "操作太频繁，请等 1-2 分钟再获取验证码"
-                else error.tip.ifBlank { "验证码发送失败" }
-            throw CiweimaoException(tip, error)
-        }
+        requireCurrent(config.loginRevision)
+        dispatched()
+        val response = request("signup/send_verify_code", parameters)
+        requireCurrent(config.loginRevision)
+        if (config.isLatest) session.rememberCode(response)
     }
 
     fun login(loginName: String, password: String, verifyCode: String = "", proof: GeetestProof? = null): JSONObject {

@@ -5,12 +5,40 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.HttpURLConnection
 import java.net.URL
+import java.io.IOException
+import java.security.MessageDigest
 
 class NativeDownloadStateTest {
     private val batch = PendingNativeDownload(
         namesJson = """["C++.txt","A B.epub"]""",
         optionsJson = """{"request_id":"first","images":true}""",
     )
+
+    @Test fun savedDocumentMustMatchAfterCloseIncludingTheLastBuffer() {
+        val bytes = ByteArray(128 * 1024 + 7) { it.toByte() }
+        val expected = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val name = "renamed.txt"
+        verifySavedDocument(name, expected) { bytes.inputStream() }
+        for (bad in listOf(byteArrayOf(), bytes.copyOf(3), bytes.copyOf().apply { this[lastIndex]++ })) {
+            val error = assertThrows(IllegalStateException::class.java) {
+                verifySavedDocument(name, expected) { bad.inputStream() }
+            }
+            assertTrue(error.message.orEmpty().contains(name))
+        }
+    }
+
+    @Test fun missingOrUnreadableDocumentCannotConfirmSuccessfulSave() {
+        for (failure in listOf(null, IOException("offline"), SecurityException("permission"))) {
+            val error = assertThrows(IllegalStateException::class.java) {
+                verifySavedDocument("actual.epub", byteArrayOf()) {
+                    if (failure != null) throw failure
+                    null
+                }
+            }
+            assertTrue(error.message.orEmpty().contains("actual.epub"))
+            assertTrue(error.message.orEmpty().contains("未确认"))
+        }
+    }
 
     @Test fun eventsCarryTheOriginalIdWithoutChangingLegacyRequests() {
         for (type in listOf("started", "error", "completed")) {

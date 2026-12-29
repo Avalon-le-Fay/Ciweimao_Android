@@ -3,14 +3,12 @@ package com.avalon.cwm.backend.online
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Official account context retained in memory across password, Geetest and code steps. */
 internal class AccountLoginSession {
     private var account = ""
     private var loginToken = ""
     private var toCode = ""
-    private val sendingCode = AtomicBoolean()
     private val uuid = "android" + UUID.randomUUID().toString()
 
     @Synchronized
@@ -41,15 +39,6 @@ internal class AccountLoginSession {
         return mapOf("account" to account, "login_token" to loginToken)
     }
 
-    fun sendOnce(send: () -> Unit) {
-        require(sendingCode.compareAndSet(false, true)) { "验证码正在发送，请稍候" }
-        try {
-            send()
-        } finally {
-            sendingCode.set(false)
-        }
-    }
-
     @Synchronized
     fun rememberCode(response: JSONObject) {
         val target = response.optJSONObject("data")?.text("to_code").orEmpty()
@@ -68,8 +57,62 @@ internal class AccountLoginSession {
     }
 }
 
+internal fun verificationTarget(name: String, config: CiweimaoClientConfig): Triple<String, String, String> {
+    val target = name.trim()
+    val identity = if ('@' in target) target else try {
+        CiweimaoAuth.normalizeLatestPhoneNumber(target)
+    } catch (_: IllegalArgumentException) {
+        // Keep incomplete form inputs distinct. Dispatch validates the number.
+        target
+    }
+    return Triple(config.loginRevision, identity, config.appVersion)
+}
+
+/** Guard secondary sends across all windows and device profiles for the same login. */
+internal class SecondaryCodeSends(private val clock: () -> Long = System::nanoTime) {
+    private val sending = mutableSetOf<Triple<String, String, String>>()
+    private val deadlines = mutableMapOf<Triple<String, String, String>, Long>()
+
+    fun sendOnce(name: String, config: CiweimaoClientConfig, send: (dispatched: () -> Unit) -> Unit): JSONObject {
+        val target = verificationTarget(name, config)
+        synchronized(this) {
+            val now = clock()
+            deadlines.entries.removeAll { it.value - now <= 0 }
+            deadlines[target]?.let { until ->
+                return JSONObject().put("ok", false).put("error", "请等待验证码发送冷却结束")
+                    .put("retry_after_seconds", 1 + (until - now - 1) / 1_000_000_000L)
+            }
+            require(sending.add(target)) { "验证码正在发送，请稍候" }
+        }
+        var dispatched = false
+        try {
+            send { dispatched = true }
+            return JSONObject().put("ok", true).put("retry_after_seconds", 60)
+        } catch (error: Exception) {
+            if (!dispatched) throw error
+            if (error is CiweimaoApiException && error.explicitRejection) {
+                dispatched = false
+                val tip = if (error.code == "220008") "操作太频繁，请等 1-2 分钟再获取验证码"
+                    else error.tip.ifBlank { "验证码发送失败" }
+                throw CiweimaoException(tip, error)
+            }
+            return JSONObject().put("ok", false).put("send_uncertain", true).put("retry_after_seconds", 60)
+                .put("error", "验证码发送结果未确认，请先查收，稍后再试")
+        } finally {
+            synchronized(this) {
+                if (dispatched) deadlines[target] = clock() + 60_000_000_000L
+                sending.remove(target)
+            }
+        }
+    }
+
+    @Synchronized fun retire(revision: String) { deadlines.keys.removeAll { it.first == revision } }
+    @Synchronized fun clear() { deadlines.clear() }
+}
+
 /** Bounded cache of pending auth sessions; no credentials are written to disk. */
 internal object AccountLoginSessions {
+    val secondaryCodes = SecondaryCodeSends()
     private class Entry(val session: AccountLoginSession, val revision: String, var used: Long)
     private val entries = linkedMapOf<String, Entry>()
     private const val TTL_MILLIS = 30L * 60L * 1000L
@@ -90,6 +133,7 @@ internal object AccountLoginSessions {
     // entries created by the revision that has actually ended.
     @Synchronized
     fun retire(revision: String) {
+        secondaryCodes.retire(revision)
         entries.entries.removeAll { it.value.revision == revision }
     }
 
@@ -99,7 +143,11 @@ internal object AccountLoginSessions {
     }
 
     @Synchronized
-    fun clear() { entries.values.forEach { it.session.clear() }; entries.clear() }
+    fun clear() {
+        entries.values.forEach { it.session.clear() }
+        entries.clear()
+        secondaryCodes.clear()
+    }
 
     private fun key(name: String, config: CiweimaoClientConfig): String {
         val parts = listOf(name, config.loginRevision, config.appVersion, config.deviceToken, config.transportBackend) +

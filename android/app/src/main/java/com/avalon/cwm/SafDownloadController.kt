@@ -13,6 +13,8 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -64,6 +66,27 @@ internal fun <T> withDownloadResponse(
     } finally {
         connection.disconnect()
     }
+}
+
+// A provider can acknowledge the entire write and retain only a prefix. Reopen
+// after close so a failed read or delayed commit never confirms a download.
+internal fun verifySavedDocument(name: String, expected: ByteArray, reopen: () -> InputStream?) {
+    val actual = try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        checkNotNull(reopen()).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(count > 0)
+                digest.update(buffer, 0, count)
+            }
+        }
+        digest.digest()
+    } catch (error: Exception) {
+        throw IllegalStateException("无法读取已写入的「$name」，保存结果未确认，请核对文件", error)
+    }
+    check(actual.contentEquals(expected)) { "「$name」保存后内容不一致，请核对文件并重试" }
 }
 
 class SafDownloadController(
@@ -297,12 +320,13 @@ class SafDownloadController(
         mimeType: String,
         write: (OutputStream) -> Unit,
     ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
         val targetName = uniqueName(tree, requestedName, existingNames)
         val target = tree.createFile(mimeType, targetName)
             ?: error("无法在所选目录创建文件")
         try {
             appContext.contentResolver.openOutputStream(target.uri, "w")?.use { output ->
-                write(output)
+                write(DigestOutputStream(output, digest))
                 output.flush()
             } ?: error("无法写入所选目录")
         } catch (error: Throwable) {
@@ -313,6 +337,11 @@ class SafDownloadController(
             throw error
         }
         val finalName = runCatching { target.name }.getOrNull() ?: targetName
+        // Keep a completed document if verification is inconclusive. Only the
+        // write failure branch above may remove a partially written file.
+        verifySavedDocument(finalName, digest.digest()) {
+            appContext.contentResolver.openInputStream(target.uri)
+        }
         existingNames?.add(finalName)
         return finalName
     }

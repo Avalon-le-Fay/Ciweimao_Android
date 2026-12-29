@@ -163,8 +163,14 @@ internal class PhoneSmsSessions(
         require(entry.codeRequested) { "请先获取短信验证码并完成人机验证" }
         entry.identity?.let { return JSONObject(it.toString()) }
         val identity = authenticate(entry.session, code, config, proof)
-        require(identity.optString("account").isNotBlank() && identity.optString("login_token").isNotBlank()) {
-            "短信登录响应缺少有效账号会话"
+        // A successful verification may already have consumed the code. An incomplete
+        // identity cannot be activated, so retire it without resetting the send budget.
+        val readerId = identity.opt("reader_id")
+        if ((identity.opt("account") as? String).isNullOrBlank() ||
+            (identity.opt("login_token") as? String).isNullOrBlank() ||
+            (readerId !is Number && (readerId !is String || readerId.isBlank()))) {
+            entries.remove(sessionId)
+            throw IllegalArgumentException("短信登录响应不完整，请重新获取验证码")
         }
         entry.identity = JSONObject(identity.toString())
         entry.expires = nowMillis() + TTL_MILLIS

@@ -708,7 +708,9 @@ test('password and reset code state cannot outlive edits to the account or verif
   const resend=ctx.$('#btn-pwd-resend');
   const again=resend.onclick();respond({ok:true});await again;
   assert.equal(resend.disabled,true);
-  pwd.events.input();assert.equal(resend.disabled,false);
+  pwd.events.input();assert.equal(resend.disabled,true);
+  pwd.value='third';pwd.events.input();assert.equal(resend.disabled,false);
+  pwd.value='second';pwd.events.input();assert.equal(resend.disabled,true);
   ctx.$('#reset-name').value='reset-1';
   const reset=ctx.$('#btn-reset-code');
   const sending=reset.onclick();ctx.$('#reset-name').value='reset-2';
@@ -1818,6 +1820,51 @@ function resendPage(overrides={}){
   vm.runInContext(source('function syncPageActivity()', "document.addEventListener('visibilitychange',syncPageActivity);"),ctx);
   return {ctx,ticks,advance:ms=>{now+=ms;}};
 }
+
+test('secondary sends keep their cooldown on uncertain replies and password edits',async()=>{
+  for(const kind of ['lost','partial','uncertain','success','wait']){
+    let sends=0;
+    const {ctx,advance}=resendPage({authApi:async url=>{
+      if(url.endsWith('/password_login'))return {ok:false,need_code:true,code_sent:false};
+      sends++;
+      if(kind==='lost')throw new TypeError('offline');
+      if(kind==='partial')return {};
+      if(kind==='uncertain')return {ok:false,send_uncertain:true};
+      if(kind==='wait')return {ok:false,retry_after_seconds:7,error:'冷却中'};
+      return {ok:true};
+    }});
+    const resend=ctx.$('#btn-pwd-resend'),password=ctx.$('#pwd-pass');
+    await resend.onclick();
+    if(!['success','wait'].includes(kind))assert.match(ctx.messages.at(-1),/未确认/);
+    password.value+='!';password.events.input();
+    await ctx.$('#btn-pwd-login').onclick();
+    assert.equal(ctx.$('#pwd-code-row').style.display,'flex');
+    assert.equal(resend.disabled,true);
+    await resend.onclick();
+    assert.equal(sends,1);
+    advance(kind==='wait'?7000:60000);ctx.syncPageActivity();
+    assert.equal(resend.disabled,false);
+    await resend.onclick();
+    assert.equal(sends,2);
+  }
+});
+
+test('secondary rejection permits correction and late replies stay bound to the original account',async()=>{
+  let resolve;
+  const {ctx}=resendPage({authApi:()=>new Promise(done=>{resolve=done;})});
+  const resend=ctx.$('#btn-pwd-resend'),name=ctx.$('#pwd-name');
+  const rejected=resend.onclick();resolve({ok:false,error:'拒绝'});await rejected;
+  assert.equal(resend.disabled,false);
+  const pending=resend.onclick();
+  name.value='other';name.events.input();
+  resolve({ok:true});await pending;
+  assert.equal(resend.disabled,false);
+  assert.equal(ctx.messages.at(-1),'拒绝');
+  name.value='first';name.events.input();
+  assert.equal(resend.disabled,true);
+  ctx.loginRevision='new';ctx.invalidateVerificationInputs();
+  assert.equal(resend.disabled,false);
+});
 
 test('all three resend buttons follow elapsed time, including a foreground event before the next tick',async()=>{
   const {ctx,ticks,advance}=resendPage();

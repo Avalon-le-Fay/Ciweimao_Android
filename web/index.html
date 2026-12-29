@@ -5024,6 +5024,7 @@ async function continueCodeChallenge(result,payload,isCurrent){
     body:JSON.stringify(Object.assign({},payload,{geetest:proof}))});
 }
 let passwordInputVersion=0,resetInputVersion=0;
+const passwordSends=new Map();
 function cancelResendTimer(button){
   if(button._resendTimer!=null)clearInterval(button._resendTimer);
   button._resendTimer=null;button._resendTick=null;
@@ -5036,31 +5037,41 @@ function invalidatePasswordCode(){
   ++passwordInputVersion;
   $('#pwd-code').value='';
   $('#pwd-code-row').style.display='none';
-  stopResend($('#btn-pwd-resend'),'重发');
+  syncPasswordSend();
 }
 const resetSends=new Map();
-function resetName(){
-  const value=$('#reset-name').value.trim();
+function verificationName(field){
+  const value=$(field).value.trim();
   if(value.includes('@'))return value;
   const compact=value.replace(/\s+/g,'');
   const mainland=compact.match(/^(?:\+?86)?(1\d{10})$/);
   if(mainland)return '1-'+mainland[1];
   return /^[1-9]\d{0,5}-\d{4,15}$/.test(compact)?compact:value;
 }
+function passwordTarget(){
+  return JSON.stringify([loginRevision,verificationName('#pwd-name'),_ver()]);
+}
+function resetName(){return verificationName('#reset-name');}
 function resetTarget(){
   // 与服务端共用登录版本、目标和协议。传输方式及设备显示设置不改变发码目标。
   return JSON.stringify([loginRevision,resetName(),_ver()]);
 }
 let resetFormTarget;
+function syncCodeSend(sends,target,button,label){
+  const now=Date.now();
+  for(const [id,send] of sends)if(send.until&&send.until<=now)sends.delete(id);
+  const send=sends.get(target);
+  stopResend(button,label);
+  if(!send)return;
+  if(send.until)startResendUntil(button,label,send.until);
+  else{button.disabled=true;button.textContent='发送中…';}
+}
+function syncPasswordSend(){
+  syncCodeSend(passwordSends,passwordTarget(),$('#btn-pwd-resend'),'重发');
+}
 function syncResetSend(){
   resetFormTarget=resetTarget();
-  const now=Date.now(),button=$('#btn-reset-code');
-  for(const [id,send] of resetSends)if(send.until&&send.until<=now)resetSends.delete(id);
-  const send=resetSends.get(resetFormTarget);
-  stopResend(button,'获取验证码');
-  if(!send)return;
-  if(send.until)startResendUntil(button,'获取验证码',send.until);
-  else{button.disabled=true;button.textContent='发送中…';}
+  syncCodeSend(resetSends,resetFormTarget,$('#btn-reset-code'),'获取验证码');
 }
 function invalidateResetCode(){
   ++resetInputVersion;
@@ -5086,7 +5097,8 @@ function passwordContext(sending=false){
 function showPasswordCode(result){
   $('#pwd-code-row').style.display='flex';
   toast(result.error||(result.code_sent?'验证码已发送，请查收后填入再登录':'需要二次验证码，请点击重发'));
-  if(result.code_sent)startResend($('#btn-pwd-resend'),'重发');
+  if(result.code_sent===true)passwordSends.set(passwordTarget(),{until:Date.now()+60000});
+  syncPasswordSend();
 }
 // 密码登录（极验与短信二次验证分开处理）
 async function doPwdLogin(){
@@ -5182,27 +5194,43 @@ $('#btn-pwd-resend').onclick=async()=>{
   const context=passwordContext(true),name=context.payload.login_name;
   if(!name){toast('请填账号');return;}
   const b=$('#btn-pwd-resend');
+  const target=passwordTarget(),pending=passwordSends.get(target);
+  if(pending&&(!pending.until||pending.until>Date.now())){syncPasswordSend();return;}
   if(b.disabled)return;
-  b.disabled=true;b.textContent='发送中…';
+  const state={until:0};
+  passwordSends.set(target,state);
+  syncPasswordSend();
+  let r;
   try{
     const payload=authPayload({login_name:name,code_purpose:'password_login'});
-    const r=await authApi('/api/online/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    if(!context.current())return;
-    if(r.need_geetest){
+    r=await authApi('/api/online/send_code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  }catch(error){
+    if(error.status>=400&&error.status<500&&error.data&&error.data.ok===false)r=error.data;
+  }
+  if(r&&r.need_geetest===true){
+    passwordSends.delete(target);
+    try{
+      if(!context.current())return;
       const login={...context.payload};delete login.ver_code;
       const response=await continueCodeChallenge(r,login,context.current);
       if(response.need_code){
         if(context.current())showPasswordCode(response);
       }else await _afterLogin(response,name);
-      return;
-    }
-    if(r.ok){toast('验证码已重发');startResend(b,'重发');}
-    else toast(r.error);
-  }catch(error){
-    if(!error.stale)toast('验证码发送失败: '+authFailureText(error));
-  }finally{
-    if(!b._resendTimer)stopResend(b,'重发');
+    }catch(error){
+      if(!error.stale)toast('验证码发送失败: '+authFailureText(error));
+    }finally{syncPasswordSend();}
+    return;
   }
+  // Even if the form changed, retain the outcome for its original target.
+  const uncertain=!r||typeof r.ok!=='boolean'||r.send_uncertain===true;
+  const retry=r&&r.retry_after_seconds;
+  const seconds=Number.isSafeInteger(retry)&&retry>0?retry:uncertain||r.ok?60:0;
+  if(seconds)state.until=Date.now()+seconds*1000;
+  else passwordSends.delete(target);
+  if(target===passwordTarget())syncPasswordSend();
+  if(!context.current())return;
+  if(uncertain)toast('验证码发送结果未确认，请先查收，稍后再试');
+  else toast(r.ok?'验证码已重发':r.error||'验证码发送失败');
 };
 function startResend(btn,idleText,seconds){
   const duration=Math.max(1,Math.min(120,Number(seconds)||60));

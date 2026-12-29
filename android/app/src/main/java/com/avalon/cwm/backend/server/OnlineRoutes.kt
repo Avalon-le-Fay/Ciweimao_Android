@@ -214,7 +214,6 @@ internal class OnlineRoutes(
             val loginConfig = authConfig(payload, version, device)
             CiweimaoAuth.seedAccountLogin(loginName, loginConfig, runtime.accounts.load())
             CiweimaoAuth.sendCode(loginName, loginConfig, runtime.accounts::requireCurrent)
-            JSONObject().put("ok", true)
         }
     }
 

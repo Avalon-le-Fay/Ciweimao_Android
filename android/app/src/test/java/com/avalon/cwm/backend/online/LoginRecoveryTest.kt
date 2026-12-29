@@ -26,7 +26,7 @@ class LoginRecoveryTest {
         },
         authenticate = { _, _, _, _ ->
             checked++
-            JSONObject().put("account", "account").put("login_token", "dummy")
+            JSONObject().put("account", "account").put("login_token", "dummy").put("reader_id", 100)
         },
         nowMillis = { time },
     )
@@ -110,6 +110,40 @@ class LoginRecoveryTest {
         assertEquals(rejected.getString("sms_session_id"), uncertain.getString("sms_session_id"))
         sms.login(uncertain.getString("sms_session_id"), phone, "123456", config)
         assertEquals(1, checked)
+    }
+
+    @Test fun incompleteSmsIdentityRequiresFreshCodeAndKeepsCooldown() {
+        for (invalid in listOf<Any?>(null, JSONObject.NULL, " ", JSONObject(), false)) {
+            var attempts = 0
+            var dispatched = 0
+            val sessions = PhoneSmsSessions(
+                prepare = { number, _ -> CiweimaoAuth.PhoneCodeSession(number, "offline", "fixture", "device", time) },
+                send = { _, _, _ -> dispatched++ },
+                authenticate = { _, _, _, _ ->
+                    val reader = JSONObject().put("account", "offline")
+                        .put("reader_id", if (++attempts == 1) invalid else "123")
+                    CiweimaoAuth.extractIdentity(JSONObject().put("data", JSONObject()
+                        .put("reader_info", reader).put("login_token", "fixture")))
+                },
+                nowMillis = { time },
+            )
+            val first = sessions.sendCode(phone, config).getString("sms_session_id")
+            val failure = assertThrows(IllegalArgumentException::class.java) {
+                sessions.login(first, phone, "123456", config)
+            }
+            assertTrue(stableOnlineError(failure).contains("重新获取"))
+            assertThrows(SmsSessionExpired::class.java) { sessions.login(first, phone, "123456", config) }
+            val wait = sessions.sendCode(phone, config)
+            assertFalse(wait.optBoolean("activation_pending"))
+            assertEquals(60, wait.getInt("retry_after_seconds"))
+            assertEquals(1, dispatched)
+            assertEquals(1, attempts)
+            time += PhoneSmsSessions.RESEND_MILLIS
+            val fresh = sessions.sendCode(phone, config).getString("sms_session_id")
+            assertNotEquals(first, fresh)
+            assertEquals("123", sessions.login(fresh, phone, "123456", config).getString("reader_id"))
+            assertEquals(2, dispatched)
+        }
     }
 
     @Test fun lostActivationCanContinueOrBeExplicitlyAbandonedAfterCooldown() {
@@ -273,16 +307,18 @@ class LoginRecoveryTest {
         }
     }
 
-    @Test fun twoWindowsCannotDispatchOverlappingSecondaryCodesAndFailureUnlocksTheForm() {
+    @Test fun secondaryTimeoutAndSuccessBlockManualRetriesAcrossWindows() {
         val session = AccountLoginSession()
         session.seed(JSONObject().put("account", "offline").put("login_token", "fixture"))
+        val sends = SecondaryCodeSends { time * 1_000_000L }
         var sent = 0
         val secondary = AccountPasswordLogin(config, { path, _ ->
             when (path) {
                 "signup/use_geetest" -> JSONObject().put("data", JSONObject().put("need_use_geetest", "2"))
                 "signup/send_verify_code" -> {
                     sent++
-                    val competing = AccountPasswordLogin(config, { _, _ -> error("overlapping request") }, session = session)
+                    val competing = AccountPasswordLogin(config, { _, _ -> error("overlapping request") },
+                        secondaryCodes = sends)
                     val busy = assertThrows(IllegalArgumentException::class.java) { competing.sendCode(login) {} }
                     assertTrue(busy.message.orEmpty().contains("正在发送"))
                     if (sent == 1) throw IOException("missing response")
@@ -290,13 +326,35 @@ class LoginRecoveryTest {
                 }
                 else -> error("unexpected request")
             }
-        }, session = session)
-        assertThrows(IOException::class.java) { secondary.sendCode(login) {} }
-        secondary.sendCode(login) {}
+        }, session = session, secondaryCodes = sends)
+        val uncertain = secondary.sendCode(login) {}
+        assertTrue(uncertain.getBoolean("send_uncertain"))
+        assertFalse(uncertain.getBoolean("ok"))
+        val other = AccountPasswordLogin(config.copy(deviceToken = "other"), { _, _ -> error("unexpected request") },
+            secondaryCodes = sends)
+        assertEquals(60, other.sendCode(login) {}.getInt("retry_after_seconds"))
+        time += 59_999
+        assertEquals(1, secondary.sendCode(login) {}.getInt("retry_after_seconds"))
+        time++
+        assertTrue(secondary.sendCode(login) {}.getBoolean("ok"))
         assertEquals("target-2", session.codeTarget())
-        secondary.sendCode(login) {}
-        assertEquals("target-3", session.codeTarget())
-        assertEquals(3, sent)
+        assertFalse(other.sendCode(login) {}.getBoolean("ok"))
+        assertEquals(2, sent)
+    }
+
+    @Test fun secondaryCodesOnlyCoolDownWhenDispatchMayHaveSucceeded() {
+        val sends = SecondaryCodeSends { 0L }
+        assertThrows(IllegalArgumentException::class.java) {
+            sends.sendOnce(phone, config) { throw IllegalArgumentException("preflight") }
+        }
+        assertThrows(CiweimaoException::class.java) {
+            sends.sendOnce(phone, config) { dispatch -> dispatch(); throw CiweimaoApiException("220008", "rejected") }
+        }
+        val unknown = sends.sendOnce(phone, config) { dispatch -> dispatch(); throw CiweimaoApiException("", "") }
+        assertTrue(unknown.getBoolean("send_uncertain"))
+        assertEquals(60, sends.sendOnce("2-123 456", config) { error("duplicate") }.getInt("retry_after_seconds"))
+        assertTrue(sends.sendOnce(phone, config.copy(loginRevision = "B")) { it() }.getBoolean("ok"))
+        assertTrue(sends.sendOnce(login, config) { it() }.getBoolean("ok"))
     }
 
     @Test fun obsoleteResetFormsReleaseTheirSlotsButCannotEvictCurrentOrInFlightForms() {
