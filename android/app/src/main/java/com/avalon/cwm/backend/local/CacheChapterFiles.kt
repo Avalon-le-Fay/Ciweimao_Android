@@ -62,9 +62,11 @@ internal class CacheChapterReferences(
                 if (external) {
                     // The entire directory is staged. Never include unrelated files,
                     // subdirectories, empty placeholders or uncatalogued chapters.
-                    require(regular && chapter in catalogue[book.name].orEmpty() &&
-                        (readable == null || chapter in readable[book.name].orEmpty())) {
+                    require(regular && chapter in catalogue[book.name].orEmpty()) {
                         "原来源有无法确认归属的文件或子目录，仅可删除内部副本"
+                    }
+                    require(readable == null || chapter in readable[book.name].orEmpty()) {
+                        "原来源有未登记为已下载的章节文件，可能包含已导出的 TXT，仅可删除内部副本"
                     }
                 }
                 if (chapter != null && regular) candidates += chapter

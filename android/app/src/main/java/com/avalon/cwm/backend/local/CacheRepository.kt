@@ -400,8 +400,9 @@ class CacheRepository(private val paths: RuntimePaths) {
     private fun sourceVersionForDeletion(source: WritableCacheSource, ids: List<String>): CacheSourceVersion {
         return readSourceSnapshot(source.database) { copy, databaseVersion ->
             val plan = keysForBooks(copy, source.books, source.keys, ids, external = true)
+            val exported = ExportReceipt.exportedTextHashes(paths, ::checkActive)
             for ((book, names) in plan.checkedFiles) {
-                requireNoExportedBooks(paths, File(source.books, book), names, ::checkActive)
+                requireNoExportedBooks(paths, File(source.books, book), names, ::checkActive, exported)
             }
             // A split import may use an entirely different backup for keys.
             // Paths alone cannot establish ownership across unrelated roots.
@@ -458,23 +459,33 @@ class CacheRepository(private val paths: RuntimePaths) {
                     }
                 }) { stage ->
                     val next = RuntimePaths(stage)
-                    copyDatabaseFiles(paths.database, next.database)
-                    try {
-                        validateDatabaseSnapshot(paths.database, next.database)
-                    } catch (error: Exception) {
-                        if (source != null || !error.isCorruptCacheDatabase()) throw error
-                        damagedDatabase = true
+                    // Only an explicit internal cleanup may proceed without a
+                    // catalogue. Keep any empty main file and orphan journals.
+                    val missingDatabase = source == null && (!paths.database.exists() ||
+                        (paths.database.isFile && paths.database.length() == 0L))
+                    damagedDatabase = missingDatabase
+                    if (!missingDatabase) {
+                        copyDatabaseFiles(paths.database, next.database)
+                        try {
+                            validateDatabaseSnapshot(paths.database, next.database)
+                        } catch (error: Exception) {
+                            if (source != null || !error.isCorruptCacheDatabase()) throw error
+                            damagedDatabase = true
+                        }
                     }
                     internalStats = if (damagedDatabase) {
                         // Never guess which keys belong to a book when its
                         // catalogue is unreadable. Preserve all original DB bytes.
-                        for (suffix in DATABASE_SIDECARS) {
-                            val file = File(next.database.path + suffix)
-                            check(!file.exists() || file.delete()) { "无法重建数据库暂存副本" }
+                        if (!missingDatabase) {
+                            for (suffix in DATABASE_SIDECARS) {
+                                val file = File(next.database.path + suffix)
+                                check(!file.exists() || file.delete()) { "无法重建数据库暂存副本" }
+                            }
+                            copyDatabaseFiles(paths.database, next.database)
+                            verifyCopiedDatabase(paths.database, next.database, ::checkActive)
                         }
-                        copyDatabaseFiles(paths.database, next.database)
-                        verifyCopiedDatabase(paths.database, next.database, ::checkActive)
-                        retainPreviousCache(paths.data, next.data, emptySet(), ::checkActive, ids.toSet())
+                        retainPreviousCache(paths.data, next.data, emptySet(), ::checkActive, ids.toSet(),
+                            skipDatabase = !missingDatabase)
                         DeleteStats(ids.sumOf { indexChapterFiles(File(paths.data, it)).size },
                             0, 0, 0, emptyMap(), true)
                     } else {
@@ -767,6 +778,8 @@ class CacheRepository(private val paths: RuntimePaths) {
             val incoming = RuntimePaths(stage)
             copyDatabaseFiles(database, incoming.database)
             val imported = mutableMapOf<String, Set<String>>()
+            val writable = binding?.takeIf { !refreshing || previouslyBound }
+            val exported = ExportReceipt.exportedTextHashes(paths, ::checkActive)
             for (file in keys.checkedChildren()) {
                 checkActive()
                 if (!file.hasCacheContent()) continue
@@ -784,7 +797,13 @@ class CacheRepository(private val paths: RuntimePaths) {
                 for (chapter in directory.checkedChildren()) {
                     checkActive()
                     if (!chapter.hasCacheContent()) continue
-                    FileTools.copyVerified(chapter, File(destination, chapter.name))
+                    val staged = File(destination, chapter.name)
+                    FileTools.copyVerified(chapter, staged)
+                    // Ordinary writable imports check the same staged bytes when
+                    // constructing the inventory. Read-only sources have no inventory.
+                    if (writable == null && chapterFileId(staged.name) != null) {
+                        requireImportChapter(paths, staged, exported)
+                    }
                 }
                 imported[directory.name] = destination.checkedChildren().mapTo(mutableSetOf()) { it.name }
                 bookCount++
@@ -803,7 +822,6 @@ class CacheRepository(private val paths: RuntimePaths) {
                 })
             val incomingKeys = indexCacheKeys(incoming.keys, checkActive = ::checkActive)
             chapterCount = checkCacheMerge(paths.data, incoming.data, incomingKeys, ::checkActive)
-            val writable = binding?.takeIf { !refreshing || previouslyBound }
             val bound = writable?.resolved()?.put("mode", mode) ?: JSONObject()
             bound.put("read_paths", resolved)
             if (writable != null) {
@@ -811,7 +829,9 @@ class CacheRepository(private val paths: RuntimePaths) {
                     it.catalogueVersions(imported.keys, ::checkActive)
                 }
                 bound.put("imports", importedBookVersions(incoming.data, incoming.keys, imported, records,
-                    ::checkActive, original = writable))
+                    ::checkActive, original = writable) { chapter, digest ->
+                    requireImportChapter(paths, chapter, exported, digest)
+                })
             }
             retainPreviousCache(paths.data, incoming.data, incomingKeys.keys, ::checkActive)
             File(stage, config.name).writeText(configValue)
@@ -851,11 +871,18 @@ class CacheRepository(private val paths: RuntimePaths) {
                     "无法合并数据库日志，请稍后重试"
                 }
             }
-            opened.rawQuery("PRAGMA quick_check", null).use { cursor ->
-                check(cursor.moveToNext() && cursor.getString(0) == "ok") { "导入的数据库未通过完整性检查" }
-            }
+            opened.checkCacheIntegrity()
             require(isCacheDatabase(opened::tableColumns)) { "数据库中没有可识别的书籍或章节表，请检查导入来源" }
-            if (replacingLibrary) opened.checkReplacement(paths, requireNotNull(destination.parentFile), ::checkActive, backupDamaged)
+            if (replacingLibrary) {
+                val incoming = requireNotNull(destination.parentFile)
+                // Opening SQLite can replay a journal. Inspect a disposable copy
+                // and keep the original and its sidecars intact for recovery.
+                if (paths.database.hasCacheContent()) {
+                    readSourceSnapshot(paths.database) { copy, _ ->
+                        opened.checkReplacement(paths, incoming, copy, ::checkActive, backupDamaged)
+                    }
+                } else opened.checkReplacement(paths, incoming, null, ::checkActive, backupDamaged)
+            }
         } finally {
             opened.close()
         }
@@ -869,16 +896,32 @@ class CacheRepository(private val paths: RuntimePaths) {
 internal fun refreshedSourceMode(mode: String, explicit: String?): String =
     if (explicit?.trim() == mode) mode else "legacy_$mode"
 
+// A numeric filename may have been reused for a real cache after an export.
+// Only inspect incoming chapter bytes. Neither a name nor an old cached TXT
+// should prevent a later import from repairing this chapter.
+internal fun requireImportChapter(
+    paths: RuntimePaths, chapter: File, exported: Set<String>, digest: ByteArray? = null,
+) {
+    val matches = exported.isNotEmpty() && FileTools.hexDigest(digest ?: FileTools.digest(chapter)) in exported
+    require(!matches && !ExportReceipt.possibleEditedText(paths, chapter, trustName = false)) {
+        "书籍 ${chapter.parentFile?.name} 的 ${chapter.name} 疑似已导出的 TXT，已停止导入并保留原缓存，请核对来源"
+    }
+}
+
 // Older app versions could write a numeric book name inside another backup.
 // Even a pending receipt rules out deleting the TXT as an encrypted chapter.
 internal fun requireNoExportedBooks(
     paths: RuntimePaths, directory: File, names: Set<String>, checkActive: () -> Unit = {},
+    exported: Set<String> = ExportReceipt.exportedTextHashes(paths, checkActive),
 ) {
-    if (!paths.stateFile(".exports").exists()) return
     for (name in names) {
         checkActive()
-        if (!name.endsWith(".txt")) continue
-        require(!ExportReceipt.exists(paths, directory, name.removeSuffix(".txt"))) {
+        // A backup may use any of the chapter aliases accepted by inspectBooks,
+        // including a bare ID or an ID with a numeric suffix.
+        val candidate = File(directory, name)
+        val samePath = name.endsWith(".txt") && ExportReceipt.exists(paths, directory, name.removeSuffix(".txt"))
+        require(!samePath &&
+            !ExportReceipt.matchesText(candidate, exported) && !ExportReceipt.possibleEditedText(paths, candidate)) {
             "原来源中包含已导出的 TXT，请保留原来源，仅删除内部副本"
         }
     }

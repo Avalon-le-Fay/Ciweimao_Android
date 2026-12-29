@@ -422,7 +422,7 @@ test('LAN display distinguishes saved state and active listener; browsers cannot
 
 test('an expired SMS session can be replaced and the proof stays on the matching send',async()=>{
   const posted=[];
-  const ctx=setup(requestIds+source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);"),{
+  const ctx=setup(requestIds+source('let phoneSmsPending=', "document.getElementById('phone-area').addEventListener('change',invalidatePhoneSms);"),{
     _ver:()=> '2.9.366',authPayload:p=>p,startResend(){},authFailureText:e=>e.message,
     requestHumanVerification:async challenge=>({session_id:challenge.session_id}),
     authApi:async(url,opts)=>{
@@ -449,7 +449,7 @@ test('an expired SMS session can be replaced and the proof stays on the matching
 
 test('late SMS confirmation refreshes the current login instead of accepting stale form values',async()=>{
   let refresh=0;
-  const ctx=setup(requestIds+source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);"),{
+  const ctx=setup(requestIds+source('let phoneSmsPending=', "document.getElementById('phone-area').addEventListener('change',invalidatePhoneSms);"),{
     _ver:()=> '2.9.366',authPayload:p=>p,onStatus:async()=>{refresh++;},
     authApi:async()=>{
       ctx.$('#code-name').value='+852 88888888';ctx.invalidatePhoneSms();
@@ -652,7 +652,7 @@ test('LAN settings hide all three APK-only update controls',()=>{
 
 const loginFields=source('function authPayload(data)', 'const TRANSPORT_STORAGE_KEY=');
 const passwordHandlers=source('async function submitAccountAuth(', '// ===== 独立手机号短信登录');
-const smsHandlers=source('let phoneSmsPending=', "$('#code-name').addEventListener('input',invalidatePhoneSms);");
+const smsHandlers=source('let phoneSmsPending=', "document.getElementById('phone-area').addEventListener('change',invalidatePhoneSms);");
 function loginPage(overrides){
   const ctx=setup(requestIds+loginFields+passwordHandlers+smsHandlers,{
     loginRevision:'initial',selectedDeviceContext:()=>({device_mode:'compat'}),
@@ -718,6 +718,20 @@ test('password and reset code state cannot outlive edits to the account or verif
   ctx.invalidateVerificationInputs();
   assert.equal(ctx.$('#reset-code').value,'');
   assert.equal(ctx.$('#pwd-code').value,'');
+});
+test('reset phone formatting keeps the same cooldown and code while a different number clears both',async()=>{
+  for(const [typed,equivalent] of [['2-123 456','2-123456'],['+86 138 0000 0000','13800000000']]){
+    const sent=[];
+    const ctx=loginPage({authApi:async(url,o)=>{sent.push(JSON.parse(o.body).login_name);return {ok:true};}});
+    ctx.resetPanel(true);
+    const name=ctx.$('#reset-name'),button=ctx.$('#btn-reset-code'),code=ctx.$('#reset-code');
+    name.value=typed;name.events.input();await button.onclick();
+    code.value='1234';name.value=equivalent;name.events.input();
+    assert.equal(code.value,'1234');assert.equal(button.disabled,true);
+    await button.onclick();assert.equal(sent.length,1);
+    name.value='2-123457';name.events.input();
+    assert.equal(code.value,'');assert.equal(button.disabled,false);
+  }
 });
 test('unknown password-change outcome and failed auto-login both reconcile without resubmitting',async()=>{
   for(const result of [{ok:false,change_uncertain:true},{ok:true,password_changed:true,auto_login:false}]){
@@ -922,6 +936,37 @@ test('lost SMS lookup cannot activate a different phone or automatically resend'
   await ctx.$('#btn-code-login').onclick();
   assert.equal(calls.filter(url=>url.endsWith('send_status')).length,2);
   assert.equal(calls.filter(url=>url.endsWith('login')).length,0);
+});
+
+test('incomplete SMS receipts and lookups only recover a usable session for the original request',async()=>{
+  for(const bad of [
+    {ok:true},
+    {ok:true,code_sent:true,sms_session_id:' '},
+    {ok:true,code_sent:'false',sms_session_id:'wrong'},
+    {ok:false,code_sent:true,sms_session_id:'wrong'},
+    {ok:true,code_sent:true,send_uncertain:true,sms_session_id:'wrong'}
+  ]){
+    const calls=[];
+    const ctx=loginPage({
+      authApi:async(url,options)=>{
+        calls.push([url.split('/').at(-1),JSON.parse(options.body)]);
+        if(calls.length<=2)return bad;
+        if(url.endsWith('/send_status'))return {ok:false,send_uncertain:true,code_sent:false,sms_session_id:'received'};
+        return {ok:false};
+      },_afterLogin(){}
+    });
+    await ctx.$('#btn-send-code').onclick();
+    assert.equal(ctx.$('#btn-send-code').textContent,'查询发送结果');
+    assert.doesNotMatch(ctx.messages.join(' '),/已发送/);
+    ctx.$('#code-val').value='1234';
+    await ctx.$('#btn-code-login').onclick();
+    assert.deepEqual(calls.map(([action])=>action),['send_code','send_status','send_status','login']);
+    for(const [,body] of calls.slice(1,3)){
+      assert.equal(body.sms_request_id,calls[0][1].sms_request_id);
+      assert.equal(body.ver_code,undefined);
+    }
+    assert.equal(calls[3][1].sms_session_id,'received');
+  }
 });
 
 test('only stale verification dialogs are dismissed, without cancelling a download',async()=>{
@@ -1482,6 +1527,54 @@ test('a successful but late acknowledgement connects the reopened picker to the 
   assert.match(ctx.selectionOutcome({status:'done',message:'完成: 1 章\n未购 1 + 失败 1'}),/失败 1/);
 });
 
+test('a late receipt for a second range does not orphan the first selection',async()=>{
+  const callbacks=[];
+  let ids=['12'],asks=0;
+  const ctx=setup(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
+    _chapModalBid:'1',_chapSeq:1,_chapModalName:'Book',loginRevision:'A',_chapSelectionData:{login_revision:'A'},
+    closeChapModal(){},onlineDownload:async(b,c,n,selected,accept)=>callbacks.push(accept),
+    confirmDialog:async()=>{asks++;return false;}
+  });
+  const button=ctx.$('#chap-modal-ok'),list=ctx.$('#chap-list');
+  list.querySelectorAll=()=>ids.map(chapterId=>({dataset:{chapterId}}));
+  list._selectionSerial=0;
+  await button.onclick();ctx._chapSeq++;
+  callbacks[0]({task_id:'first',status:'running'});
+  assert.equal(button.disabled,true);
+  ids=['12','13'];list._selectionSerial++;button.disabled=false;
+  await button.onclick();
+  ids=['12'];list._selectionSerial++;ctx.showRecoveredSelection();
+  callbacks[1]({task_id:'second',status:'accepted'});
+  ctx.showRecoveredSelection([{task_id:'first',status:'done',result:{got:1}},
+    {task_id:'second',status:'done',result:{got:2}}]);
+  assert.equal(button.disabled,false);
+  assert.match(ctx.$('#chap-feedback').textContent,/完成 1 章/);
+  await button.onclick();assert.equal(asks,1);assert.equal(callbacks.length,2);
+  ids=['13','12'];list._selectionSerial++;ctx.showRecoveredSelection();
+  assert.match(ctx.$('#chap-feedback').textContent,/完成 2 章/);
+});
+
+test('a different selection receipt cannot cancel a pending retry confirmation',async()=>{
+  const accepted=[],sent=[];
+  let ids=['12'],confirm;
+  const ctx=setup(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
+    _chapModalBid:'10',_chapSeq:1,_chapModalName:'Book',loginRevision:'A',_chapSelectionData:{login_revision:'A'},
+    closeChapModal(){},onlineDownload:async(b,c,n,selected,callback)=>{sent.push([...selected]);accepted.push(callback);},
+    confirmDialog:()=>new Promise(resolve=>{confirm=resolve;})
+  });
+  const button=ctx.$('#chap-modal-ok'),list=ctx.$('#chap-list');
+  list.querySelectorAll=()=>ids.map(chapterId=>({dataset:{chapterId}}));
+  list._selectionSerial=1;
+  await button.onclick();ctx._chapSeq++;
+  accepted[0]({task_id:'one',status:'done',result:{got:1}});
+  ids=['12','13'];list._selectionSerial++;await button.onclick();
+  ids=['12'];list._selectionSerial++;ctx.showRecoveredSelection();
+  const retry=button.onclick();
+  accepted[1]({task_id:'two',status:'accepted'});
+  confirm(true);await retry;
+  assert.deepEqual(sent,[['12'],['12','13'],['12']]);
+});
+
 test('clearing a recovered task elsewhere enables a confirmed retry only after a fresh successful poll',async()=>{
   let accepted,dialog,posts=0,confirm=false;
   const ctx=setup(source('function checkedChapterIds(', 'const _outputsSyncedForDoneTasks='),{
@@ -1647,4 +1740,212 @@ test('the cache page reports database backups and explains quarantined resume fi
   await ctx.$('#btn-local-delete').onclick();
   assert.match(dialog.messageHtml,/续传正文将移至内部备份/);
   assert.match(ctx.$('#cache-delete-result').textContent,/已隔离 2 份续传正文.*\/backup\/1.*原库和密钥已保留/);
+});
+
+test('only a confirmed login for this revision can announce success',async()=>{
+  for(const state of ['active','other','expired','empty','offline']){
+    const ctx=setup(source('let _onlineStatusRequestId=', 'function invalidateLoginView(')+
+      source('async function onStatus(', "$('#btn-auth-retry')")+
+      source('async function _afterLogin(', 'async function loginFailed('),{
+      _showOnlineAuthStatusFailure(){},_hideOnlineAuthStatus(){},_resetOnlineAuthVisualState(){},
+      dismissLoginVerification(){},invalidatePhoneSms(){},invalidatePasswordCode(){},invalidateResetCode(){},
+      authFailureText:e=>e.message,pendingDownloads:new Map(),unconfirmedDownloads:new Map(),_chapModalBid:null,clearShelf(){},
+      _showOnlineUserState(){},loadShelf(){},showWallet(){},icon(){},getComputedStyle:()=>({display:'none'}),
+      authApi:async()=>({logged_in:state==='active'||state==='other',login_revision:state==='other'?'C':'B',
+        info:state==='empty'?null:{reader_name:'user',temporary:state==='offline',error:'检查未通过'}})
+    });
+    await ctx._afterLogin({ok:true,login_revision:'B'},'first');
+    assert.equal(ctx.messages.some(m=>m.includes('登录成功')),state==='active',state);
+    if(state==='empty'||state==='expired')assert.equal(ctx.$('#online-loginbox').style.display,'block');
+    if(state==='offline')assert.match(ctx.messages.at(-1),/登录状态检查失败/);
+    if(state==='expired')assert.match(ctx.messages.at(-1),/登录态失效/);
+  }
+});
+
+test('a confirmed password change survives a negative or superseded login check',async()=>{
+  for(const status of ['active','expired','other','aborted']){
+    const ctx=loginPage({
+      authApi:async()=>({ok:true,password_changed:true,auto_login:true,login_revision:'changed'}),
+      onStatus:async()=>{
+        if(status==='aborted')throw new Error('status aborted');
+        ctx.loginRevision=status==='other'?'other':'changed';
+        return status!=='expired';
+      }
+    });
+    ctx.$('#reset-name').value='first';
+    ctx.$('#reset-code').value='1234';
+    ctx.$('#reset-pass').value=ctx.$('#reset-pass-confirm').value='new input';
+    await ctx.$('#btn-reset-submit').onclick();
+    assert.match(ctx.messages.at(-1),/密码修改成功/);
+    assert.equal(ctx.messages.some(m=>m.includes('已自动登录')),status==='active');
+  }
+});
+
+test('failed automatic login keeps the confirmed password change visible after the real status check',async()=>{
+  for(const info of [null,{error:'旧账号失效'},{temporary:true,error:'复查超时'}]){
+    const calls=[];
+    const ctx=loginPage({
+      _onlineStatusRequestId:0,loginRetryDelay:3000,_chapModalBid:null,
+      _showOnlineAuthChecking(){},_hideOnlineAuthStatus(){},_resetOnlineAuthVisualState(){},
+      _showOnlineAuthStatusFailure(){},clearShelf(){},
+      authApi:async url=>{
+        calls.push(url);
+        if(url.endsWith('/modify'))return {ok:true,password_changed:true,auto_login:false};
+        return {logged_in:false,login_revision:'initial',info};
+      }
+    });
+    vm.runInContext(source('function scheduleLoginRetry()', 'function invalidateLoginView(')+
+      source('async function onStatus(', "$('#btn-auth-retry')"),ctx);
+    ctx.resetPanel(true);
+    ctx.$('#reset-code').value='1234';
+    ctx.$('#reset-pass').value=ctx.$('#reset-pass-confirm').value='new input';
+    await ctx.$('#btn-reset-submit').onclick();
+    assert.deepEqual(calls,['/api/online/password_reset/modify','/api/online/status']);
+    assert.match(ctx.messages.at(-1),/密码修改成功.*自动登录失败.*新密码登录/);
+  }
+});
+
+function resendPage(overrides={}){
+  let now=1000;
+  const ticks=[];
+  const ctx=loginPage({
+    Date:{now:()=>now},setInterval(fn){ticks.push(fn);return 77;},
+    loginRetryAt:0,resumePausedPolls(){},checkUiRevision(){},
+    authApi:async()=>({ok:true,code_sent:true,sms_session_id:'sent',retry_after_seconds:60}),
+    ...overrides
+  });
+  ctx.document.documentElement={classList:{toggle(){}}};
+  vm.runInContext(source('function syncPageActivity()', "document.addEventListener('visibilitychange',syncPageActivity);"),ctx);
+  return {ctx,ticks,advance:ms=>{now+=ms;}};
+}
+
+test('all three resend buttons follow elapsed time, including a foreground event before the next tick',async()=>{
+  const {ctx,ticks,advance}=resendPage();
+  const buttons=['#btn-pwd-resend','#btn-reset-code','#btn-send-code'].map(ctx.$);
+  ctx.$('#reset-name').value='fixture@example.invalid';
+  for(const button of buttons)await button.onclick();
+  assert.equal(ticks.length,3);
+  advance(21500);
+  for(const tick of ticks)tick();
+  for(const button of buttons)assert.equal(button.textContent,'39s');
+  advance(38499);ctx.syncPageActivity();
+  for(const button of buttons){
+    assert.equal(button.textContent,'1s');
+    assert.equal(button.disabled,true);
+  }
+  advance(12001);ctx.syncPageActivity();
+  for(const button of buttons){
+    assert.equal(button.disabled,false);
+    assert.equal(button._resendTimer,null);
+    assert.equal(button._resendTick,null);
+  }
+});
+
+test('an old countdown cannot end a new cooldown or unlock a pending send on another target',async()=>{
+  for(const [action,field,replacement] of [
+    ['#btn-pwd-resend','#pwd-name','other'],['#btn-reset-code','#reset-name','other'],
+    ['#btn-send-code','#code-name','12345679']
+  ]){
+    let reply;
+    const {ctx,ticks,advance}=resendPage({authApi:()=>new Promise(resolve=>{reply=resolve;})});
+    const sent={ok:true,code_sent:true,sms_session_id:'sent',retry_after_seconds:60};
+    ctx.$('#reset-name').value='first';
+    const button=ctx.$(action),input=ctx.$(field);
+    const first=button.onclick();reply(sent);await first;
+    const old=ticks.at(-1);
+    advance(45000);
+    input.value=replacement;input.events.input();
+    const second=button.onclick();
+    advance(16000);ctx.syncPageActivity();old();
+    assert.equal(button.disabled,true);
+    assert.match(button.textContent,/发送中/);
+    reply(sent);await second;
+    advance(5000);ctx.syncPageActivity();old();
+    assert.equal(button.textContent,'55s');
+    assert.equal(button.disabled,true);
+    advance(55000);ticks.at(-1)();
+    assert.equal(button.disabled,false);
+  }
+});
+
+test('a cooldown ending during SMS login keeps resend disabled until submission finishes',async()=>{
+  let respond;
+  const {ctx,ticks,advance}=resendPage({
+    authApi:async url=>url.endsWith('/login')?new Promise(resolve=>{respond=resolve;}):
+      {ok:true,code_sent:true,sms_session_id:'sent',retry_after_seconds:5},
+    _afterLogin(){}
+  });
+  const send=ctx.$('#btn-send-code');
+  await send.onclick();
+  ctx.$('#code-val').value='1234';
+  const request=ctx.$('#btn-code-login').onclick();
+  advance(7000);ctx.syncPageActivity();ticks[0]();
+  assert.equal(send.disabled,true);
+  assert.equal(send._resendTimer,null);
+  respond({ok:false});await request;
+  assert.equal(send.disabled,false);
+});
+
+test('a partial response cannot confirm a password change or imply automatic login',async()=>{
+  for(const reply of [{ok:true},{ok:true,password_changed:false,auto_login:true},
+                      {ok:true,password_changed:true,login_revision:'changed'}]){
+    let posts=0,checks=0;
+    const ctx=loginPage({
+      authApi:async()=>{posts++;return reply;},
+      onStatus:async()=>{checks++;ctx.loginRevision='changed';return true;}
+    });
+    vm.runInContext(source('async function loginFailed(', 'let _pendingGeetest='),ctx);
+    ctx.$('#reset-name').value='first';
+    ctx.$('#reset-code').value='1234';
+    ctx.$('#reset-pass').value=ctx.$('#reset-pass-confirm').value='new input';
+    await ctx.$('#btn-reset-submit').onclick();
+    assert.equal(posts,1);
+    assert.equal(checks,1);
+    assert.doesNotMatch(ctx.messages.join(' '),/已自动登录/);
+    assert.equal(ctx.messages.some(m=>m.includes('密码修改成功')),reply.password_changed===true);
+    if(!reply.password_changed)assert.match(ctx.messages.at(-1),/结果未确认.*避免重复提交/);
+  }
+});
+
+test('format-only phone edits preserve sends, codes, cooldowns and uncertain delivery lookups',async()=>{
+  for(const state of ['sent','sending','lost','changed','invalid']){
+    const calls=[];
+    let resolve,reads=0;
+    const sent={ok:true,sms_session_id:'original',code_sent:true,retry_after_seconds:60};
+    const ctx=loginPage({
+      authApi:async(url,o)=>{
+        const action=url.split('/').at(-1);
+        calls.push([action,JSON.parse(o.body)]);
+        if(action==='send_code'){
+          if(state==='lost')throw new TypeError('offline');
+          return new Promise(r=>{resolve=r;});
+        }
+        if(action==='send_status')return ++reads===1?{ok:false}:sent;
+        return {ok:false};
+      },_afterLogin(){}
+    });
+    const name=ctx.$('#code-name'),button=ctx.$('#btn-send-code'),code=ctx.$('#code-val');
+    const pending=button.onclick();
+    if(state!=='sending'){if(resolve)resolve(sent);await pending;}
+    code.value='1234';
+    for(const number of ['+852 1234-5678','(1234) 5678']){
+      name.value=number;name.events.input();
+      assert.equal(code.value,'1234',state);
+    }
+    if(state==='sending'){resolve(sent);await pending;}
+    if(state==='lost')assert.equal(button.textContent,'查询发送结果');
+    else assert.equal(button._resendTimer,77);
+    if(state==='changed'||state==='invalid'){
+      name.value=state==='changed'?'12345679':'123';name.events.input();
+      name.value='12345678';name.events.input();
+      assert.equal(code.value,'');assert.equal(button.disabled,false);
+      code.value='1234';await ctx.$('#btn-code-login').onclick();
+      assert.equal(calls.length,1);continue;
+    }
+    await ctx.$('#btn-code-login').onclick();
+    assert.deepEqual(calls.map(([action])=>action),state==='lost'?
+      ['send_code','send_status','send_status','login']:['send_code','login']);
+    assert.equal(calls.at(-1)[1].sms_session_id,'original');
+    assert.equal(calls.at(-1)[1].phone_number,'2-12345678');
+  }
 });

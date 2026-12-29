@@ -11,6 +11,11 @@ import com.avalon.cwm.backend.core.FileTools
  * 就能把它推断出来（165 夹在 164 与 166 之间）。
  */
 
+// The review notice parser and the displayed number must accept the same punctuation.
+internal val chapterNumberPrefix = Regex(
+    """^(?:([0-9０-９]{1,5})\s*[.．、,，:：]|第([零〇一二三四五六七八九十百千两0-9０-９]{1,12})[章节回][.．、,，:：]?)""",
+)
+
 /**
  * The chapter number printed in a chapter title.
  *
@@ -19,14 +24,9 @@ import com.avalon.cwm.backend.core.FileTools
  * is the only one that can match the finished file's name.
  */
 internal fun titleChapterNumber(title: String): Int? {
-    val text = title.trim()
-    if (text.isEmpty()) return null
-    Regex("^(\\d{1,5})\\s*[.、,，:：]").find(text)?.let { match ->
-        return match.groupValues[1].toIntOrNull()
-    }
-    val chinese = Regex("^第([〇零一二三四五六七八九十百千两0-9]{1,12})[章节回]").find(text)
-        ?: return null
-    val raw = chinese.groupValues[1]
+    val text = recognizedReviewTitle(title) ?: title.trimStart()
+    val match = chapterNumberPrefix.find(text) ?: return null
+    val raw = match.groupValues[1].ifEmpty { match.groupValues[2] }
     raw.toIntOrNull()?.let { return it }
     return chineseNumber(raw)
 }
@@ -126,12 +126,7 @@ internal fun pendingChapterHeading(chapter: OrderedOnlineChapter): String {
     return original
 }
 
-/**
- * 未审核章在成品里的正文：官方对未审核章节返回的就是这条占位文本
- * （与 CIWEIMAO_UNREVIEWED_MARKERS 中的“本章节内容未审核通过”一致）。
- * 写进成品时前面缩进两个全角空格，和书里其他正文段落一样——用户要的就是
- * “读到的内容出现在成品里”，而不是整章消失。
- */
+/** 导出时在原目录位置生成提示，缩进与正文一致。占位不写入断点缓存。 */
 internal fun pendingChapterNotice(): String = "　　本章节内容未审核通过"
 
 // A printed range is unique only when both endpoints identify their chapters.

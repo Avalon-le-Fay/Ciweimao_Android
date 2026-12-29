@@ -313,6 +313,50 @@ class BookPublicationTest {
         }
     }
 
+    @Test fun legacyRecommendationsAndProseLabelsRequireMatchingPartsAndRenderedContent() {
+        val paths = RuntimePaths(temp.newFolder())
+        val recommendation = """<Book {"book_name":"我的书","book_id":"123"}>"""
+        val originals = listOf("<span style='color:red'>红字</span>", "正文\n——作者的话——\n$recommendation",
+            "状态<NPC>\n<img src='page'>\n尾段",
+            "状态<NPC>台词</NPC>和<npc>\n<img src='page'>",
+            "正文<a href='link'>链接</a><sup>2</sup><del>修订</del>")
+        val image = """<img src="../images/page.png" />"""
+        val old = listOf("<p>&lt;span style='color:red'&gt;红字&lt;/span&gt;</p>",
+            "<p>正文</p><p>——作者的话——</p><p>$recommendation</p>".replace(recommendation,
+                recommendation.replace("<", "&lt;").replace(">", "&gt;")),
+            "状态<npc>$image 尾段</npc>",
+            "状态<npc>  台词 </npc> 和  <npc>  $image </npc>",
+            "<p>正文&lt;a href=&apos;link&apos;&gt;链接&lt;/a&gt;&lt;sup&gt;2&lt;/sup&gt;&lt;del&gt;修订&lt;/del&gt;</p>")
+        val updated = listOf("<p>红字</p>", "<p>正文</p><p>——作者的话——</p><p>此为作者推书，书名：我的书，ID：123</p>",
+            "<p>状态&lt;NPC&gt;</p>$image<p>尾段</p>",
+            "<p>状态&lt;NPC&gt;台词&lt;/NPC&gt;和&lt;npc&gt;</p>$image",
+            "<p>正文链接<sup>2</sup></p><del>修订</del>", "<p>新增</p>")
+        fun publish(bodies: List<String>, first: String = originals.first()) {
+            BookPublication.write(paths, "示例") { txt, epub, parts, _ ->
+                txt.writeText(bodies.joinToString())
+                java.util.zip.ZipOutputStream(epub.outputStream()).use { zip ->
+                    zip.putNextEntry(java.util.zip.ZipEntry("OEBPS/images/page.png"))
+                    zip.write("image".toByteArray())
+                    bodies.forEachIndexed { i, body ->
+                        val suffix = if (bodies === old) "" else "_b10_c" + (i + 1)
+                        zip.putNextEntry(java.util.zip.ZipEntry("OEBPS/chapters/chapter_$i$suffix.xhtml"))
+                        zip.write("<body><h1>章$i</h1>$body</body>".toByteArray())
+                        parts.resolve("章$i.txt").writeText(if (i == 0) first else originals.getOrElse(i) { "新增" })
+                    }
+                }
+            }
+        }
+        publish(old)
+        assertThrows(IllegalStateException::class.java) { publish(updated, "红字") }
+        assertThrows(IllegalStateException::class.java) { publish(updated.map { it.replace("123", "456") }) }
+        assertThrows(IllegalStateException::class.java) { publish(updated.map { it.replace("&lt;NPC&gt;", "") }) }
+        assertThrows(IllegalStateException::class.java) { publish(updated.map { it.replace("&lt;/NPC&gt;", "") }) }
+        assertThrows(IllegalStateException::class.java) { publish(updated.map { it.replace("修订", "") }) }
+        assertEquals(old.joinToString(), paths.output.resolve("示例.txt").readText())
+        publish(updated)
+        assertEquals(updated.joinToString(), paths.output.resolve("示例.txt").readText())
+    }
+
     @Test fun legacyLayoutMayChangeWithoutLosingSwappingOrMovingAnIllustration() {
         val paths = RuntimePaths(temp.newFolder())
         fun entries(body: String, asset: String, old: Boolean = false): Map<String, String> {

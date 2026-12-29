@@ -259,11 +259,25 @@ class EpubWriter internal constructor(
         title: String,
         raw: String,
         images: Map<String, ImageAsset>,
-    ): String {
+    ): String = buildString {
+        append("<h1>").append(escapeXml(title)).append("</h1>")
+        // Close malformed body markup before rendering the note. Its images
+        // must never become body pages when the EPUB is read back.
+        val note = chapterNoteRange(raw)
+        append(renderFragment(if (note == null) raw else raw.substring(0, note.first), images))
+        // An untrusted paragraph can have the same visible title. Only this
+        // writer-generated boundary separates rendered body pages from notes.
+        if (images.isNotEmpty()) append(CHAPTER_BODY_END)
+        if (note != null) {
+            append("<p>——作者的话——</p>")
+            append(renderFragment(raw.substring(note.last + 1), images))
+        }
+    }
+
+    private fun renderFragment(raw: String, images: Map<String, ImageAsset>): String {
         if ('<' !in raw && '&' !in raw) {
-            val markup = raw.lines().map(String::trim).filter(String::isNotEmpty)
+            return raw.lines().map(String::trim).filter(String::isNotEmpty)
                 .joinToString("") { "<p>${escapeXml(it)}</p>" }
-            return "<h1>${escapeXml(title)}</h1>$markup"
         }
         val document = parseChapterBody(raw)
         document.outputSettings()
@@ -300,7 +314,7 @@ class EpubWriter internal constructor(
                 node.remove()
             }
         }
-        val markup = buildString {
+        return buildString {
             val paragraph = StringBuilder()
             fun flush() {
                 if (paragraph.isNotBlank()) append("<p>").append(paragraph.toString().trim()).append("</p>")
@@ -324,7 +338,6 @@ class EpubWriter internal constructor(
             }
             flush()
         }
-        return "<h1>${escapeXml(title)}</h1>$markup"
     }
 
     private fun chapterXhtml(chapter: ChapterAsset, images: Map<String, ImageAsset>): String = xmlHeader() + """

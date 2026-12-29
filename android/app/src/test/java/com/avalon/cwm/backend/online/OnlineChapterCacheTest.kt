@@ -22,6 +22,7 @@ class OnlineChapterCacheTest {
     @Test fun cachedPlaceholdersAndEmptyMarkupDoNotSkipDownloadButImageChaptersDo() {
         title.writeText("旧标题")
         for (raw in listOf("本章节内容未审核通过", "　该章节未审核通过　", "<p>章节未审核</p>",
+            "<p>本章节内容未审核通过</p>\n<p>本章节内容未审核通过</p>", "　该章节 未审核通过。",
             "<p><br></p>", "<div><span>&nbsp;</span></div>", "&#160;", "&nbsp;",
             " &nbsp;\n\n\n——作者的话——\n\n只有附言")) {
             body.writeText(raw)
@@ -29,6 +30,7 @@ class OnlineChapterCacheTest {
             assertNull(raw, read())
         }
         for (raw in listOf("<p><img src='https://example.invalid/a.png'/></p>", "正文", "<img src='a'/>",
+            "前一章审核不通过，今天补更", "该章节未审核通过\n这是小说里的台词",
             "正文\n\n\n——作者的话——\n\n前一章审核不通过")) {
             body.writeText(raw)
             stamp.writeText(digest(title.readText(), raw))
@@ -39,13 +41,15 @@ class OnlineChapterCacheTest {
     @Test fun rejectsInvisibleAndReviewBodiesButKeepsLiteralStoryLabels() {
         writeChapterCache(directory, "42", "旧标题", "可读正文")
         for (value in listOf("<img src=''>", "<style>p { color:red }</style>", "<script>noop</script>",
-            "审核未通过", "第8章 审核未通过", "该章节审核未通过", "第23章 该章节审核未通过。", "【该章节未审核通过】", "\uFEFF\u200B")) {
+            "该章节审核未通过", "章节未审核通过。", "【该章节未审核通过】", "\uFEFF\u200B",
+            "\u200d\u200c", "\u202e\ufe0f", "\ufffd", "&#8205;&#8204;")) {
             assertNotNull(value, unavailableBody(value))
             assertThrows(IllegalArgumentException::class.java) { writeChapterCache(directory, "42", "New", value) }
             assertEquals("可读正文", read()?.second)
         }
         assertTrue(isUnreviewedChapterMeta("165.该章节审核未通过", null))
-        for (value in listOf("<NPC>", "<HP:100>", "他说，该章节审核未通过。", "前一章审核不通过，我改了结局。")) {
+        for (value in listOf("审核未通过", "第8章 审核未通过", "第23章 该章节审核未通过。",
+            "<NPC>", "<HP:100>", "他说，该章节审核未通过。", "前一章审核不通过，我改了结局。")) {
             assertNull(value, unavailableBody(value))
             writeChapterCache(directory, "42", "标题", value)
             assertEquals(value, read()?.second)
@@ -76,16 +80,17 @@ class OnlineChapterCacheTest {
         assertEquals("标题" to "甲", read())
     }
 
-    @Test fun mixedShortNoticesAndInvisibleFormatCharactersCannotReplaceReadableText() {
+    @Test fun onlyWholeNoticesAndIdenticalRepetitionsArePlaceholders() {
         writeChapterCache(directory, "42", "标题", "可读正文")
-        for (text in listOf("该章节未审核通过\n本章节内容未审核通过", "该章节审核未通过，请稍后再试。",
-            "该章节未审核通过！\n该章节未审核通过！", "<p>该章节未审核通过</p><p>本章节内容未审核通过</p>",
-            "\u200d\u200c", "\u202e\ufe0f", "\ufffd", "&#8205;&#8204;")) {
-            assertNotNull(text, unavailableBody(text))
+        for (text in listOf("该章节未审核通过", "【本章节内容未审核通过】",
+            "该章节未审核通过\n该章节未审核通过", "<p>本章节内容未审核通过</p><p>本章节内容未审核通过</p>")) {
+            assertEquals(text, "pending", unavailableBody(text))
             assertThrows(IllegalArgumentException::class.java) { writeChapterCache(directory, "42", "标题", text) }
             assertEquals("可读正文", read()?.second)
         }
-        for (story in listOf("👨‍👧", "该章节审核未通过！她念出了提示。", "第一章 启程", "第1章", "一", "0", "审核未通过。第一章")) {
+        for (story in listOf("👨‍👧", "该章节审核未通过！她念出了提示。", "第一章 启程", "第1章", "一", "0", "审核未通过。第一章",
+            "请稍后重试。", "该章节审核未通过\n请稍后重试。", "审核未通过\n12",
+            "该章节未审核通过\n本章节内容未审核通过", "<p>该章节未审核通过</p><img src='https://example.invalid/a.png'>")) {
             assertNull(story, unavailableBody(story))
             writeChapterCache(directory, "42", "标题", story)
             assertEquals(story, read()?.second)

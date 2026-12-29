@@ -20,9 +20,24 @@ internal fun openCacheDatabase(file: File, mode: Int): SQLiteDatabase =
     SQLiteDatabase.openDatabase(file.absolutePath, null, mode or SQLiteDatabase.NO_LOCALIZED_COLLATORS) { }
 
 internal fun Exception.isCorruptCacheDatabase(): Boolean =
-    this is SQLiteDatabaseCorruptException ||
+    this is SQLiteDatabaseCorruptException || this is CacheIntegrityFailure ||
         message.orEmpty().contains("file is not a database", ignoreCase = true) ||
         message.orEmpty().contains("database disk image is malformed", ignoreCase = true)
+
+private class CacheIntegrityFailure : IllegalStateException("数据库未通过完整性检查")
+
+internal fun requireIntegrityResult(result: String?) {
+    check(!result.isNullOrBlank()) { "未能读取数据库完整性检查结果" }
+    if (result != "ok") throw CacheIntegrityFailure()
+}
+
+internal fun SQLiteDatabase.checkCacheIntegrity() {
+    // A stale index can have the right number of entries but point to
+    // different rows. One integrity error is enough to stop replacement.
+    rawQuery("PRAGMA integrity_check(1)", null).use { cursor ->
+        requireIntegrityResult(if (cursor.moveToNext()) cursor.getString(0) else null)
+    }
+}
 
 data class DatabaseCacheDeleteResult(
     val chapterIds: Set<String>,
@@ -125,7 +140,7 @@ class CiweimaoDatabase private constructor(
         if (external) require(catalogueSupport(database::tableColumns).export) {
             "原来源缺少可读卷章目录，仅可删除内部副本"
         }
-        val readable = if (external) selected.associateWith { database.readCatalogue(it, checkActive).chapterIds() }
+        val readable = if (external) selected.associateWith { database.readCatalogue(it, checkActive).downloadedIds() }
             else null
         val references = CacheChapterReferences(selected, readable)
         for (table in listOf("catalog1", "chapter_info")) {
@@ -178,11 +193,7 @@ class CiweimaoDatabase private constructor(
                 }
                 if (deleted > 0) rowsByTable[table] = deleted
             }
-            database.rawQuery("PRAGMA quick_check", null).use { cursor ->
-                check(cursor.moveToFirst() && cursor.getString(0) == "ok") {
-                    "数据库完整性检查失败"
-                }
-            }
+            database.checkCacheIntegrity()
             database.setTransactionSuccessful()
         } finally {
             database.endTransaction()
@@ -384,13 +395,18 @@ private fun SQLiteDatabase.readCatalogue(bookId: String, checkActive: () -> Unit
 internal fun List<Division>.chapterIds(): Set<String> =
     flatMapTo(mutableSetOf()) { division -> division.chapters.map { it.id.toString() } }
 
+// A catalogue entry alone does not establish ownership of a numeric TXT.
+internal fun List<Division>.downloadedIds(): Set<String> =
+    flatMapTo(mutableSetOf()) { it.chapters.mapNotNull { chapter -> if (chapter.downloaded) chapter.id.toString() else null } }
+
 internal fun SQLiteDatabase.checkReplacement(
-    paths: RuntimePaths, incoming: File, checkActive: () -> Unit, backupDamaged: (() -> Unit)?,
+    paths: RuntimePaths, incoming: File, previousCopy: File?, checkActive: () -> Unit, backupDamaged: (() -> Unit)?,
 ) {
     val next = catalogueSupport(::tableColumns)
-    if (paths.database.hasCacheContent()) {
+    if (previousCopy != null) {
         val previous = try {
-            openCacheDatabase(paths.database, SQLiteDatabase.OPEN_READONLY).use {
+            openCacheDatabase(previousCopy, SQLiteDatabase.OPEN_READWRITE).use {
+                it.checkCacheIntegrity()
                 catalogueSupport(it::tableColumns)
             }
         } catch (error: Exception) {

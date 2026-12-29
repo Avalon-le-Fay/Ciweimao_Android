@@ -7,6 +7,8 @@ import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.JsonFiles
 import com.avalon.cwm.backend.core.RuntimePaths
 import com.avalon.cwm.backend.export.BookPublication
+import com.avalon.cwm.backend.export.CHAPTER_BODY_END
+import com.avalon.cwm.backend.export.EpubChapters
 import com.avalon.cwm.backend.export.EpubWriter
 import com.avalon.cwm.backend.server.resolveDownload
 import com.avalon.cwm.validPng
@@ -16,7 +18,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 class ExportReceiptTest {
     @get:Rule val temp = TemporaryFolder()
@@ -32,16 +36,19 @@ class ExportReceiptTest {
 
     private fun publish(
         id: Long, vararg bodies: String, stem: String = "Sample", unavailable: Int = 0, notice: Long? = null,
-        firstTitle: String = "章0",
+        firstTitle: String = "章0", reverseIds: Boolean = false,
     ) {
         val chapters = bodies.mapIndexed { i, text ->
-            Chapter(i + 1L, if (i == 0) firstTitle else "章$i", content = text, pendingNotice = i + 1L == notice)
+            val chapterId = if (reverseIds) bodies.size.toLong() - i else i + 1L
+            Chapter(chapterId, if (i == 0) firstTitle else "章$i", content = text, pendingNotice = chapterId == notice)
         }.toMutableList()
         val book = Book(id, stem, divisions = mutableListOf(Division(1, "卷", chapters = chapters)))
         BookPublication.write(paths, stem, unavailable = { unavailable }) { txt, epub, parts, images ->
             txt.writeText(bodies.joinToString("\n"))
+            val names = mutableSetOf<String>()
             for (chapter in chapters.filterNot { it.pendingNotice }) {
-                File(parts, "${chapter.title}.txt").writeText(chapter.content)
+                val name = FileTools.uniqueChapterName(chapter.title, names)
+                File(parts, "$name.txt").writeText(chapter.content)
             }
             writer.write(book, epub, images)
         }
@@ -89,6 +96,17 @@ class ExportReceiptTest {
         assertThrows(IllegalStateException::class.java) { publish(1, "缩短") }
         assertEquals(listOf("Sample.txt"), export("Sample.txt").cleaned)
         assertEquals("甲\n乙", File(destination, "Sample.txt").readText())
+    }
+
+    @Test fun aLegacyNumericTxtLeavesDeletionEvidenceWithoutGrantingOverwriteRights() {
+        val txt = paths.output.resolve("102.txt")
+        txt.writeText("旧书")
+        assertEquals(listOf(txt.name), export(txt.name).cleaned)
+        assertTrue(ExportReceipt.exists(paths, destination, "102"))
+        assertFalse(ExportReceipt.exists(paths, destination, "101"))
+        txt.writeText("另一本")
+        assertEquals(listOf(txt.name), export(txt.name).failed)
+        assertEquals("旧书", destination.resolve(txt.name).readText())
     }
 
     @Test fun emptyLegacyFilesAreRejectedButMayBeDeleted() {
@@ -207,6 +225,256 @@ class ExportReceiptTest {
         assertEquals("甲\n修订", target.readText())
     }
 
+    // v2.1.7 committed chapter IDs, illustration inventory and per-file hashes,
+    // but did not record which page belonged to which chapter.
+    private fun removePageCounts() {
+        val index = EpubChapters.index(paths.output, "Sample")
+        val old = JsonFiles.readObject(index)!!
+        old.remove("image_counts")
+        old.remove("body_image_counts")
+        JsonFiles.write(index, old)
+        val marker = FileTools.publicationInfo(paths.output, "Sample")
+        JsonFiles.write(marker, JsonFiles.readObject(marker)!!.put("chapters_sha256", FileTools.sha256(index.readText())))
+    }
+
+    @Test fun visibleNoteTitlesAndExampleMarkupNeverChangeTheRenderedBodyBoundary() {
+        val second = "<img src='offline:b'>"
+        val note = "\n——作者的话——\n"
+        val options = OutputOptions(chapters = true, images = true)
+        for ((i, label) in listOf("——作者的话——", "<p>——作者的话——</p>", "<!--cwm-body-end-->").withIndex()) {
+            val name = "Title$i"
+            val original = tag + label + second + note + "原附言"
+            val changed = tag + label + note + "<img src='offline:c'>"
+            publish(1, original, stem = name)
+            val book = paths.output.resolve("$name.epub")
+            assertEquals(mapOf("1" to 2), EpubChapters.read(book)!!.pages!!.body)
+            assertThrows(IllegalStateException::class.java) { publish(1, changed, stem = name) }
+            assertTrue(book.delete())
+            assertThrows(IllegalStateException::class.java) { publish(1, changed, stem = name) }
+            assertEquals(listOf("$name.txt"), export("$name.txt", options = options).cleaned)
+            publish(1, changed, stem = name)
+            assertEquals(listOf("$name.txt"), export("$name.txt", options = options).failed)
+            assertEquals(original, destination.resolve("$name.txt").readText())
+        }
+    }
+
+    @Test fun oldBodyCountInferredFromAParagraphCannotMaskARealBodyPage() {
+        val old = tag + "<p>——作者的话——</p>" + tag
+        publish(1, old)
+        val index = EpubChapters.index(paths.output, "Sample")
+        val data = JsonFiles.readObject(index)!!
+        data.remove("explicit_body_boundary")
+        data.put("body_image_counts", JSONObject().put("1", 1))
+        JsonFiles.write(index, data)
+        val marker = FileTools.publicationInfo(paths.output, "Sample")
+        JsonFiles.write(marker, JsonFiles.readObject(marker)!!.put("chapters_sha256", FileTools.sha256(index.readText())))
+        assertTrue(paths.output.resolve("Sample.epub").delete())
+        assertThrows(IllegalStateException::class.java) { publish(1, tag + "\n——作者的话——\n" + tag) }
+        assertEquals(old, paths.output.resolve("Sample.txt").readText())
+        publish(1, old, "追加")
+    }
+
+    @Test fun unclosedBodyCannotConsumeTheNoteOrItsImages() {
+        val note = "\n\n　　——作者的话——\n\n"
+        val body = "<div>说明$tag"
+        val revised = body + note + "<img src='offline:note'>"
+        publish(1, tag + tag)
+        assertThrows(IllegalStateException::class.java) { publish(1, revised) }
+        assertEquals(tag + tag, paths.output.resolve("Sample.txt").readText())
+        val options = OutputOptions(chapters = true, images = true)
+        val names = listOf("Sample.txt", "Sample.epub")
+        assertEquals(names, export(*names.toTypedArray(), options = options).cleaned)
+        publish(1, revised)
+        val pages = EpubChapters.read(paths.output.resolve("Sample.epub"))!!.pages!!
+        assertEquals(mapOf("1" to 2), pages.total)
+        assertEquals(mapOf("1" to 1), pages.body)
+        assertEquals(listOf("Sample.txt"), export("Sample.txt", options = options).failed)
+        assertEquals(tag + tag, destination.resolve("逐章目录/Sample/章0.txt").readText())
+    }
+
+    @Test fun missingEpubUsesOriginalReadingOrderAndRenderedPagesAfterRetitling() {
+        val first = tag + "<img src='offline:b'>"
+        val other = "<img src='offline:c'>"
+        publish(1, first, "第二章", firstTitle = "章1")
+        removePageCounts()
+        assertTrue(paths.output.resolve("Sample.epub").delete())
+        // The same chapter filename is now used by chapter ID 2.
+        assertThrows(IllegalStateException::class.java) {
+            publish(1, tag + other, tag, firstTitle = "章1", reverseIds = true)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            publish(1, tag + "示例 &lt;img src='example'&gt;", "第二章$other", firstTitle = "章1")
+        }
+        assertEquals(first, paths.chapterOutput.resolve("Sample/章1.txt").readText())
+        publish(1, first, "第二章", "新增", firstTitle = "更正标题")
+        assertEquals(first, paths.chapterOutput.resolve("Sample/更正标题.txt").readText())
+    }
+
+    @Test fun oldReceiptsWithoutAnEpubRejectPageTransfersBetweenSameNameChapters() {
+        val first = tag + "<img src='offline:b'>"
+        val options = OutputOptions(chapters = true, images = true)
+        publish(1, first, "第二章", firstTitle = "章1")
+        assertEquals(2, export("Sample.txt", "Sample.epub", options = options).cleaned.size)
+        val file = paths.stateFile(".exports").listFiles()!!.single()
+        val data = JsonFiles.readObject(file)!!
+        data.getJSONArray("groups").getJSONObject(0).apply {
+            remove("image_counts")
+            remove("body_image_counts")
+        }
+        JsonFiles.write(file, data)
+        assertTrue(destination.resolve("Sample.epub").delete())
+        publish(1, first, tag, firstTitle = "章1", reverseIds = true)
+        assertEquals(listOf("Sample.txt"), export("Sample.txt", options = options).failed)
+        assertEquals(first + "\n第二章", destination.resolve("Sample.txt").readText())
+        assertEquals("第二章", destination.resolve("逐章目录/Sample/章1 (2).txt").readText())
+    }
+
+    @Test fun strictTextAppendIsIndependentOfAnOldEpubInTheSameReceipt() {
+        val first = tag + "\n——作者的话——\n" + tag
+        publish(1, first)
+        val txt = "Sample.txt"
+        val epub = "Sample.epub"
+        assertEquals(2, export(txt, epub).cleaned.size)
+        val receipt = paths.stateFile(".exports").listFiles()!!.single()
+        val data = JsonFiles.readObject(receipt)!!
+        data.getJSONArray("groups").getJSONObject(0).apply {
+            remove("body_image_counts")
+            remove("explicit_body_boundary")
+        }
+        // An unverifiable EPUB may not authorize a rewrite of the TXT, and a
+        // matching TXT prefix must never grant permission to overwrite the EPUB.
+        JsonFiles.write(receipt, data)
+        val external = destination.resolve(epub)
+        external.writeText("reader copy")
+        publish(1, first, "追加")
+        assertEquals(listOf(txt), export(txt).cleaned)
+        assertEquals("$first\n追加", destination.resolve(txt).readText())
+        assertEquals(listOf(epub), export(epub).failed)
+        assertEquals("reader copy", external.readText())
+    }
+
+    @Test fun totalOnlyReceiptAllowsStrictTextAppendButRejectsChangedPrefixOrReorderedIds() {
+        val initial = tag + "\n——作者的话——\n<img src='offline:b'>"
+        val txt = "Sample.txt"
+        val names = listOf(txt, "Sample.epub")
+        publish(1, initial, "第二章")
+        assertEquals(listOf(txt), export(txt).cleaned)
+        repo.deleteOutputs(listOf("Sample.epub"))
+        val file = paths.stateFile(".exports").listFiles()!!.single()
+        val data = JsonFiles.readObject(file)!!
+        data.getJSONArray("groups").getJSONObject(0).remove("body_image_counts")
+        JsonFiles.write(file, data)
+        publish(1, initial, "改动", "新增")
+        assertEquals(listOf(txt), export(txt).failed)
+        repo.deleteOutputs(names)
+        publish(1, initial, "第二章", initial, reverseIds = true)
+        assertEquals(listOf(txt), export(txt).failed)
+        repo.deleteOutputs(names)
+        publish(1, initial, "第二章", "新增")
+        val original = destination.resolve(txt)
+        assertEquals(initial + "\n第二章", original.readText())
+        original.appendText("用户备注")
+        assertEquals(listOf(txt), export(txt).failed)
+        assertTrue(original.readText().endsWith("用户备注"))
+        original.writeText(initial + "\n第二章")
+        assertEquals(listOf(txt), export(txt).cleaned)
+        assertEquals(initial + "\n第二章\n新增", original.readText())
+    }
+
+    @Test fun oldTextSurvivesDeletionOnEitherSideOfTheUpgradeAndCanStillGrow() {
+        val second = "<img src='offline:second'>"
+        for (before in listOf(true, false)) {
+            publish(1, tag + second, "第二章")
+            val archive = paths.output.resolve("Sample.epub")
+            removePageCounts()
+            if (before) assertTrue(archive.delete()) else
+                assertEquals(1, repo.deleteOutputs(listOf(archive.name)).getJSONArray("deleted").length())
+            val old = EpubChapters.local(paths.output, "Sample")!!
+            if (before) assertNull(old.pages) else assertEquals(mapOf("1" to 2), old.pages?.body)
+            assertThrows(IllegalStateException::class.java) { publish(1, tag, "第二章$second") }
+            assertEquals(tag + second, paths.chapterOutput.resolve("Sample/章0.txt").readText())
+            publish(1, tag + second, "第二章", "新增")
+            repo.deleteOutputs(listOf("Sample.txt", "Sample.epub"))
+        }
+    }
+
+    @Test fun damagedOldEpubDoesNotPreventSavingGoodTextOrRebuildingFromIntactParts() {
+        val txt = "Sample.txt"
+        val epub = "Sample.epub"
+        settings.saveAutoCleanup(false)
+        val second = "<img src='offline:second'>"
+        publish(1, tag + second, "第二章")
+        removePageCounts()
+        val archive = paths.output.resolve(epub)
+        val bytes = archive.readBytes()
+        val name = "OEBPS/chapters/chapter_1_b1_c1.xhtml".toByteArray()
+        val offset = bytes.indices.first { i -> bytes[i] == name[0] && name.indices.all { bytes[i + it] == name[it] } }
+        bytes.fill(0, offset + name.size, offset + name.size + 24)
+        archive.writeBytes(bytes)
+        assertThrows(java.io.IOException::class.java) { EpubChapters.read(archive) }
+        assertEquals(listOf(txt), export(txt).copied)
+        assertArrayEquals(paths.output.resolve(txt).readBytes(), destination.resolve(txt).readBytes())
+        assertEquals(listOf(epub), export(epub).failed)
+        assertThrows(IllegalStateException::class.java) { publish(1, tag, "第二章$second") }
+        assertThrows(IllegalStateException::class.java) {
+            paths.chapterOutput.resolve("Sample/章0.txt").writeText(tag)
+            publish(1, tag, "第二章$second")
+        }
+        paths.chapterOutput.resolve("Sample/章0.txt").writeText(tag + second)
+        publish(1, tag + second, "第二章")
+        assertEquals(mapOf("1" to 2), EpubChapters.read(archive)!!.pageCounts)
+    }
+
+    @Test fun oldTextRetryRetainsVerifiedExternalCountsAfterEpubRemoval() {
+        val txt = "Sample.txt"
+        val epub = "Sample.epub"
+        val both = OutputOptions(chapters = true, images = true)
+        settings.saveAutoCleanup(false)
+        val second = "<img src='offline:second'>"
+        publish(1, tag + second, "第二章")
+        assertEquals(2, export(txt, epub, options = both).copied.size)
+        val receipt = paths.stateFile(".exports").listFiles()!!.single()
+        val data = JsonFiles.readObject(receipt)!!
+        data.getJSONArray("groups").getJSONObject(0).apply {
+            remove("image_counts")
+            remove("body_image_counts")
+        }
+        JsonFiles.write(receipt, data)
+        removePageCounts()
+        assertTrue(paths.output.resolve(epub).delete())
+        assertEquals(listOf(txt), export(txt).copied)
+        // An interruption between planning the attachments and saving the
+        // receipt must not replace the verified counts with an unknown value.
+        val part = paths.chapterOutput.resolve("Sample/章0.txt")
+        ExportReceipt(paths, destination, "Sample").planAttachments(
+            listOf(OptionalOutputEntry("逐章目录/Sample/章0.txt", part)))
+        assertFalse(File(receipt.path + ".pending").exists())
+        assertEquals(listOf(txt), export(txt, options = both).copied)
+        assertEquals(2, JsonFiles.readObject(receipt)!!.getJSONArray("groups").getJSONObject(0)
+            .getJSONObject("image_counts").getInt("1"))
+        assertTrue(destination.resolve(epub).delete())
+        repo.deleteOutputs(listOf(txt))
+        publish(1, tag, "第二章$second")
+        assertEquals(listOf(txt), export(txt).failed)
+    }
+
+    @Test fun authorNoteCannotReplaceABodyPageLocallyOrInAnAutoCleanedExport() {
+        val second = "<img src='offline:second'>"
+        val note = "\n\n\n——作者的话——\n\n"
+        val original = tag + tag
+        publish(1, original)
+        assertThrows(IllegalStateException::class.java) { publish(1, tag + note + second) }
+        val both = OutputOptions(chapters = true, images = true)
+        val txt = "Sample.txt"
+        assertEquals(listOf(txt, "Sample.epub"), export(txt, "Sample.epub", options = both).cleaned)
+        publish(1, tag + note + second)
+        assertEquals(listOf(txt), export(txt, options = both).failed)
+        assertEquals(original, destination.resolve(txt).readText())
+        assertEquals(original, destination.resolve("逐章目录/Sample/章0.txt").readText())
+        publish(1, tag + second + note + second)
+        assertEquals(listOf(txt), export(txt, options = both).cleaned)
+    }
+
     @Test fun textReceiptKeepsPageCountsByChapterAfterCleanupAndRecovery() {
         val txt = "Sample.txt"
         val options = OutputOptions(images = true)
@@ -251,6 +519,48 @@ class ExportReceiptTest {
         assertEquals(listOf(epub), export(epub).cleaned)
         assertEquals(listOf(txt), export(txt).failed)
         assertEquals("$tag$second\n第二章", destination.resolve(txt).readText())
+    }
+
+    @Test fun legacyJointReceiptCannotBorrowTheEpubInventoryForADifferentTextEdition() {
+        val txt = "Sample.txt"
+        val epub = "Sample.epub"
+        val options = OutputOptions(chapters = true, images = true)
+        val first = tag + "<img src='offline:b'>"
+        val changed = "第二章<img src='offline:c'>"
+        publish(1, first, "第二章")
+        assertEquals(listOf(txt), export(txt, options = options).cleaned)
+        repo.deleteOutputs(listOf(epub))
+        publish(1, tag, changed)
+        assertEquals(listOf(epub), export(epub).cleaned)
+        repo.deleteOutputs(listOf(txt))
+
+        // Old writers grouped both formats solely by chapter IDs, even across revisions.
+        val receipt = paths.stateFile(".exports").listFiles()!!.single()
+        val data = JsonFiles.readObject(receipt)!!
+        val groups = data.getJSONArray("groups")
+        assertEquals(2, groups.length())
+        val combined = JSONObject()
+        for (i in 0 until groups.length()) {
+            val files = groups.getJSONObject(i).getJSONObject("files")
+            files.keys().forEach { key -> combined.put(key, files.getString(key)) }
+        }
+        val legacy = JSONObject().put("ids", groups.getJSONObject(0).getJSONArray("ids")).put("files", combined)
+        data.put("groups", org.json.JSONArray().put(legacy))
+        val originals = combined.keys().asSequence().associate { name ->
+            val file = destination.resolve(name)
+            file to file.readBytes()
+        }
+        publish(1, tag, changed, "追加")
+        for (savedTotals in listOf(false, true)) {
+            // An intermediate release could have saved counts read from the EPUB.
+            if (savedTotals) legacy.put("image_counts", JSONObject().put("1", 1).put("2", 1))
+            JsonFiles.write(receipt, data)
+            val result = export(txt, options = options)
+            assertEquals(listOf(txt), result.failed)
+            assertTrue(result.cleaned.isEmpty())
+            assertTrue(paths.output.resolve(txt).isFile)
+            for ((file, bytes) in originals) assertArrayEquals(file.name, bytes, file.readBytes())
+        }
     }
 
     @Test fun oldReceiptsRecoverPageCountsFromMatchingEpubOrVerifiedParts() {
@@ -560,5 +870,63 @@ class ExportReceiptTest {
         assertEquals(expected, repo.optionalPlan(selected.take(1), options).missing)
         second.writeText("乙")
         assertEquals(listOf("Sample.txt"), export("Sample.txt", options = options).cleaned)
+    }
+
+    // Reproduce the pre-boundary writer, including the committed product digest.
+    private fun makeLegacyEpub() {
+        val archive = paths.output.resolve("Sample.epub")
+        val original = temp.newFile()
+        archive.copyTo(original, overwrite = true)
+        ZipFile(original).use { input ->
+            ZipOutputStream(archive.outputStream()).use { output ->
+                for (entry in input.entries()) {
+                    output.putNextEntry(ZipEntry(entry.name))
+                    val bytes = input.getInputStream(entry).use { it.readBytes() }
+                    if (entry.name.endsWith(".xhtml")) {
+                        output.write(String(bytes, Charsets.UTF_8).replace(CHAPTER_BODY_END, "").toByteArray())
+                    } else output.write(bytes)
+                    output.closeEntry()
+                }
+            }
+        }
+        removePageCounts()
+        val marker = FileTools.publicationInfo(paths.output, "Sample")
+        val info = JsonFiles.readObject(marker)!!
+        val digest = FileTools.digest(archive).joinToString("") { "%02x".format(it) }
+        info.getJSONObject("products").put(archive.name, "${archive.length()}:$digest")
+        JsonFiles.write(marker, info)
+        assertNull(EpubChapters.local(paths.output, "Sample")!!.pages!!.body)
+    }
+
+    @Test fun anIntactEpubCanProveAnAppendWithoutItsCompanionText() {
+        val first = tag + "\n——作者的话——\n<img src='offline:b'>"
+        val epub = "Sample.epub"
+        publish(1, first, "第二章")
+        makeLegacyEpub()
+        repo.deleteOutputs(listOf("Sample.txt"))
+        val before = paths.output.resolve(epub).readBytes()
+        assertThrows(IllegalStateException::class.java) { publish(1, first, "改动", "新增") }
+        assertArrayEquals(before, paths.output.resolve(epub).readBytes())
+        publish(1, first, "第二章", "新增")
+        assertEquals(3, EpubChapters.read(paths.output.resolve(epub))!!.count)
+    }
+
+    @Test fun oldStandaloneOrJointEpubNeedsItsOwnUnchangedChaptersAndReceipt() {
+        val first = tag + "\n——作者的话——\n<img src='offline:b'>"
+        val epub = "Sample.epub"
+        val both = listOf("Sample.txt", epub)
+        publish(1, first, "第二章")
+        makeLegacyEpub()
+        assertEquals(both, export(*both.toTypedArray()).cleaned)
+        val before = destination.resolve(epub).readBytes()
+        val text = destination.resolve("Sample.txt").readBytes()
+        publish(1, first, "替换第二章", "新增")
+        assertEquals(both, export(*both.toTypedArray()).failed)
+        assertArrayEquals(before, destination.resolve(epub).readBytes())
+        assertArrayEquals(text, destination.resolve("Sample.txt").readBytes())
+        repo.deleteOutputs(both)
+        publish(1, first, "第二章", "新增")
+        assertEquals(both, export(*both.toTypedArray()).cleaned)
+        assertEquals(3, EpubChapters.read(destination.resolve(epub))!!.count)
     }
 }

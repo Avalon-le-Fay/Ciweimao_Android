@@ -27,9 +27,9 @@ internal class ImageIntegrity(private val data: ByteArray) {
             else -> isoImage()
         }
         if (!complete) return false
-        // Android supports different HEIF/AVIF variants by release. Preserve original
-        // bytes of these formats for external readers even without a local codec.
-        if (Build.VERSION.SDK_INT == 0 || extension == "heic" || extension == "heif" || extension == "avif") return true
+        // Local JVM tests have no platform codec. On Android every format,
+        // including AVIF and HEIF, must yield real pixels before replacing a book.
+        if (Build.VERSION.SDK_INT == 0) return true
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(data, 0, size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
@@ -140,10 +140,34 @@ internal class ImageIntegrity(private val data: ByteArray) {
             }
             if (length < header || length > size - offset) return false
             if (offset == 0 && length < 16) return false
-            if (tag(offset + 4, "meta") && length > header + 12) metadata = true
-            if (tag(offset + 4, "mdat") && length > header) pixels = true
+            val start = offset + header
+            val end = offset + length.toInt()
+            if (tag(offset + 4, "meta")) metadata = imageMetadata(start, end)
+            if (tag(offset + 4, "mdat") && end - start >= 4 &&
+                (start until end).any { byte(it) != 0 }) pixels = true
             offset += length.toInt()
         }
         return offset == size && metadata && pixels
+    }
+
+    // A meta box is a FullBox. Check its child boundaries and mandatory item
+    // tables independently of the decoder (some decoders only inspect dimensions).
+    private fun imageMetadata(start: Int, end: Int): Boolean {
+        if (end - start < 4) return false
+        var at = start + 4
+        var primary = false
+        var locations = false
+        var items = false
+        while (end - at >= 8) {
+            val length = be32(at)
+            if (length !in 8L..(end - at).toLong()) return false
+            when {
+                tag(at + 4, "pitm") -> primary = length >= 14
+                tag(at + 4, "iloc") -> locations = length >= 16
+                tag(at + 4, "iinf") -> items = length >= 22
+            }
+            at += length.toInt()
+        }
+        return at == end && primary && locations && items
     }
 }

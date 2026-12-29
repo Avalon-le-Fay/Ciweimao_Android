@@ -254,6 +254,17 @@ internal object BookPublication {
             } else {
                 checkChapterCount(chapters, previous, nextCount)
                 oldIndex?.checkReplacement(nextChapters)
+                if (oldIndex?.hasCompleteIds == true && (oldIndex.pages?.needsPartCheck(nextChapters?.pages)
+                    ?: (oldIndex.illustrations.isNotEmpty() || imageCount(images) > 0))) {
+                    if (!text.exists() && epub.isFile) {
+                        requireIntact(epub)
+                        check(EpubChapters.retainsChapters(epub, newEpub, oldIndex.ids)) {
+                            "无法确认旧版 EPUB 章节及插图均已保留，请备份原成品后再试"
+                        }
+                    } else {
+                        checkPartPages(paths, stem, oldIndex, previous, nextChapters, newChapters)
+                    }
+                }
                 if (oldIndex != null && oldIndex.ids.isEmpty()) {
                     val partsMatch = previous.orEmpty().all { old ->
                         val next = File(newChapters, old.name)
@@ -353,6 +364,33 @@ internal object BookPublication {
                 .put("book_id", nextChapters?.bookId ?: JSONObject.NULL)
                 .put("selection", selection))
         }
+    }
+
+    private fun checkPartPages(
+        paths: RuntimePaths, stem: String, old: EpubChapters, parts: Array<File>?, next: EpubChapters?,
+        newChapters: File,
+    ) {
+        val error = "无法确认旧版章节插图均已保留，请备份原成品后再试"
+        val inventory = checkNotNull(expectedParts(paths.output, stem)) { error }
+        check(parts != null && parts.size == old.count && inventory.length() == old.count) { error }
+        val text = File(paths.output, "$stem.txt")
+        requireIntact(text)
+        val hashes = parts.associateWith { checkNotNull(inventory.opt(it.name) as? String) { error } }
+        // Only successful downloads were put in the old URL map. The committed
+        // digest must match before it can exclude a placeholder or a literal tag.
+        val marker = JsonFiles.readObject(FileTools.publicationInfo(paths.output, stem))
+        val map = FileTools.readCachedText(File(paths.imageCache, ".$stem.urlmap.json"))
+        val embedded = if (map != null && FileTools.sha256(map) == marker?.opt("urlmap_sha256"))
+            JSONObject(map).takeIf { it.length() == old.illustrations.size }?.keys()?.asSequence()?.toSet()
+        else null
+        check(next != null && "illustrations" !in next.missingImages) { error }
+        val updated = checkNotNull(next.pages) { error }
+        val unchanged = embedded != null && embedded.isNotEmpty() &&
+            next.ids.take(old.ids.size) == old.ids.toList() &&
+            next.illustrations.take(old.illustrations.size) == old.illustrations
+        val before = checkNotNull(recoverPartPages(text, old.ids, hashes, embedded,
+            newChapters.takeIf { unchanged }, old.illustrations.size)) { error }
+        check(before.missingFrom(updated) == null) { error }
     }
 
     private fun checkIllustrations(before: List<String>, retained: List<String>, missing: Boolean) {

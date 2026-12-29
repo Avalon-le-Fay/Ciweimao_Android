@@ -12,6 +12,8 @@ import com.avalon.cwm.backend.export.EpubWriter
 import com.avalon.cwm.backend.output.OutputRepository
 import com.avalon.cwm.backend.output.OutputSettingsRepository
 import com.avalon.cwm.backend.net.WebContentClient
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -102,10 +104,46 @@ class OnlinePublicationTest {
     }
 
     @Test fun onlyWholeShortReviewNoticesAreDiscarded() {
-        for (notice in listOf("章节未审核通过", "本章节审核未通过", "该章节审核未通过，请稍后重试。")) {
+        for (notice in listOf("章节未审核通过", "本章节内容未审核通过", "该章节未审核通过")) {
             assertEquals("pending", unavailableBody(notice))
             assertNull(unavailableBody("他说，$notice"))
             assertNull(unavailableBody("$notice 123"))
+        }
+    }
+
+    @Test fun reviewPlaceholderStaysBetweenReadableChaptersWithoutFetchingOrCachingIt() {
+        val titles = listOf("前一章", "该章节未审核通过", "关于上一章内容未审核通过的说明")
+        val rows = JSONArray()
+        for ((index, title) in titles.withIndex()) {
+            rows.put(JSONObject().put("chapter_id", (114333762 + index).toString())
+                .put("chapter_title", title).put("is_valid", "1").put("is_paid", "0").put("auth_access", "0"))
+        }
+        applyChapterPermissions(JSONArray().put(JSONObject().put("chapters", rows)), JSONArray())
+        val ordered = titles.indices.map { index ->
+            val row = rows.getJSONObject(index)
+            assertEquals(index != 1, row.getBoolean("downloadable"))
+            OrderedOnlineChapter(index + 1, "卷", row.getString("chapter_id"), row.getString("chapter_title"),
+                ChapterAccess.FREE, pending = row.getBoolean("pending"))
+        }
+        val fetched = ChapterBatchDownloader().downloadWithFetcher(ordered, onDone = {}) { batch, _ ->
+            assertEquals(listOf("114333762", "114333764"), batch.map { it.chapterId })
+            batch.associate { it.chapterId to ChapterTextResult(it.fallbackTitle, "正文" + it.sequence, "ok") }
+        }
+        val result = downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", ordered, fetched,
+            cache, paths.imageCache.resolve("Sample"), 0, null)
+        assertEquals(2, result.got)
+        assertEquals(1, result.pending)
+        assertEquals(0, result.failed)
+        assertEquals(2, paths.chapterOutput.resolve("Sample").listFiles()!!.size)
+        assertFalse(cache.resolve("114333763.txt").exists())
+        assertTrue(txt.readText().contains("正文1\n\n该章节未审核通过\n\n　　本章节内容未审核通过\n\n" + titles.last()))
+        java.util.zip.ZipFile(epub).use { zip ->
+            fun read(name: String) = zip.getInputStream(zip.getEntry("OEBPS/$name")).bufferedReader().use { it.readText() }
+            val nav = read("nav.xhtml")
+            val positions = titles.map { nav.indexOf(">$it<") }
+            assertTrue(nav, positions.first() >= 0 && positions.zipWithNext().all { (a, b) -> a < b })
+            val page = read("chapters/chapter_2_b10_p114333763.xhtml")
+            assertTrue(page, page.contains(titles[1]) && page.contains("本章节内容未审核通过"))
         }
     }
 
@@ -212,6 +250,78 @@ class OnlinePublicationTest {
         }
     }
 
+    @Test fun literalAuthorHeadingKeepsBothBodyImagesThroughParsingResumeAndRefresh() {
+        val heading = "——作者的话——"
+        val a = "<img src='a'>"
+        val b = "<img src='b'>"
+        val c = "<img src='c'>"
+        images["a"] = com.avalon.cwm.validPng()
+        images["b"] = com.avalon.cwm.validGif()
+        images["c"] = com.avalon.cwm.validJpeg()
+        fun parse(body: String, note: String = ""): String {
+            val info = JSONObject().put("chapter_id", "1").put("chapter_title", "Heading")
+                .put("txt_content", body).put("author_say", note)
+            val batch = parseChapterBatch(listOf("1"), JSONArray().put(info)) { error("unexpected CDN") }
+            val result = batch.getValue("1")
+            assertEquals("ok", result.status)
+            assertEquals(result, parseLegacyChapter("1", info) { body.toByteArray() })
+            return result.content!!
+        }
+        val first = parse(a + "<p>$heading</p>" + b)
+        assertEquals(first, parse("$a\r\n$heading\r\n$b"))
+        writeChapterCache(cache, "1", "Heading", first)
+        assemble(first)
+        val row = OrderedOnlineChapter(1, "Vol", "1", "Heading", ChapterAccess.FREE)
+        val index = EpubChapters.local(paths.output, "Sample")!!
+        assertEquals(first, reusableChapter(cache, row, index)?.second)
+        val skipped = mapOf("1" to ChapterFetchResult(row, null, null, "skip"))
+        downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", listOf(row), skipped,
+            cache, paths.imageCache.resolve("Sample"), 1, null)
+        val original = epub.readBytes()
+        assertEquals(mapOf("1" to 2), EpubChapters.read(epub)!!.pages!!.body)
+        for (file in listOf(txt, paths.chapterOutput.resolve("Sample/Heading.txt"))) {
+            assertTrue(file.readText().contains("　　$heading\n"))
+        }
+        java.util.zip.ZipFile(epub).use { zip ->
+            val chapter = zip.getEntry("OEBPS/chapters/chapter_1_b10_c1.xhtml")
+            val xml = zip.getInputStream(chapter).bufferedReader().use { it.readText() }
+            assertTrue(xml, xml.contains("<p>$heading</p>"))
+        }
+        assertThrows(IllegalStateException::class.java) { assemble(parse(a, c)) }
+        assertArrayEquals(original, epub.readBytes())
+        assertArrayEquals(images["b"], paths.imageCache.resolve("Sample/img_1.gif").readBytes())
+        assemble(parse("$a\n　　$heading\n$b", c))
+        val pages = EpubChapters.read(epub)!!.pages!!
+        assertEquals(2, pages.body!!["1"])
+        assertEquals(3, pages.total["1"])
+    }
+
+    @Test fun failedCdnObjectLeavesItsBatchSiblingsAndPendingPlaceholderIntact() {
+        val rows = (1..11).map { OrderedOnlineChapter(it, "Vol", "$it", "标题$it", ChapterAccess.FREE) }
+        val result = ChapterBatchDownloader().downloadWithFetcher(rows, onDone = { item ->
+            if (item.status == "ok") writeChapterCache(cache, item.chapter.chapterId, item.title!!, item.content!!)
+        }) { batch, _ ->
+            val infos = JSONArray(batch.map { row ->
+                JSONObject().put("chapter_id", row.chapterId).put("is_valid", if (row.sequence == 2) 0 else 1)
+                    .put("txt_content", if (row.sequence == 10) "https://example.invalid/10" else "正文[" + row.sequence + "]")
+            })
+            parseChapterBatch(batch.map { it.chapterId }, infos) { throw java.io.IOException("offline") }
+        }
+        assertEquals(ChapterFailure.CDN, result.getValue("10").failure)
+        assertFalse(ChapterBatchDownloader().allBatchesSucceeded(rows.map { it.chapterId }, result))
+        val book = downloader.assembleOutputs({}, Book(10, "Sample"), "Sample", rows, result,
+            cache, paths.imageCache.resolve("Sample"), 0, null)
+        assertEquals(listOf(9, 1, 1), listOf(book.got, book.pending, book.failed))
+        assertEquals(ChapterFailure.CDN, book.firstFailure)
+        val text = txt.readText()
+        assertTrue(text.indexOf("本章节内容未审核通过") in (text.indexOf("正文[1]") + 1) until text.indexOf("正文[3]"))
+        for (row in rows) {
+            val got = row.sequence !in listOf(2, 10)
+            assertEquals(got, text.contains("正文[" + row.sequence + "]"))
+            assertEquals(got, readChapterCache(cache, row.chapterId) != null)
+        }
+    }
+
     @Test fun escapedLiteralTagsRemainReadableInTxtChaptersAndEpubOnResume() {
         val body = normalizeChapterText("<p>例子 &lt;br&gt; &amp; &#60;b&#62;</p><br>换行 &amp;lt;")
         writeChapterCache(cache, "1", "Heading", body)
@@ -247,6 +357,20 @@ class OnlinePublicationTest {
         assertNull(usable())
         assertTrue(page.delete())
         assertNull(usable())
+    }
+
+    @Test fun damagedAvifCannotDisplaceAPublishedPngOrItsChapterCache() {
+        val original = "<img src='old'>"
+        images["old"] = com.avalon.cwm.validPng()
+        assemble(original)
+        val before = epub.readBytes()
+        images["damaged"] = com.avalon.cwm.validAvif().apply {
+            fill(0, String(this, Charsets.ISO_8859_1).indexOf("mdat") + 4)
+        }
+        assertThrows(IllegalStateException::class.java) { assemble("<img src='damaged'>") }
+        assertArrayEquals(before, epub.readBytes())
+        assertArrayEquals(images.getValue("old"), paths.imageCache.resolve("Sample/img_0.png").readBytes())
+        assertEquals(original, readChapterCache(cache, "1")?.second)
     }
 
     @Test fun retryOfFailedPureImageRefreshCannotSilentlyUseTheOldPage() {

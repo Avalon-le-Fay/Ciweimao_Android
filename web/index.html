@@ -4737,7 +4737,7 @@ async function onStatus(options={}){
   loginRevision=s.login_revision;
   if(s.logged_in){
     _hideOnlineAuthStatus();
-    const shouldAnimate=options.loginSuccess===true&&getComputedStyle(loginBox).display!=='none';
+    const shouldAnimate=options.loginSuccess===true&&options.revision===loginRevision&&getComputedStyle(loginBox).display!=='none';
     if(!shouldAnimate){
       _showOnlineUserState(loginBox,userBox);
     }
@@ -4770,9 +4770,10 @@ async function onStatus(options={}){
     loginBox.style.display='block';
     userBox.style.display='none';
     if(s.info&&s.info.error)toast('登录态失效: '+s.info.error);
+    else if(options.loginSuccess===true)toast('当前未登录，请重新登录');
   }
   loginRetryDelay=3000;
-  return true;
+  return s.logged_in&&requestId===_onlineStatusRequestId;
 }
 $('#btn-auth-retry').onclick=async()=>{
   const button=$('#btn-auth-retry');
@@ -4939,7 +4940,7 @@ async function _afterLogin(r,who){
     toast('登录结果未确认，正在核对登录状态');await onStatus();return;
   }
   if(!r.ok){toast('登录失败: '+(r.error||'请重试'));return;}
-  if(await onStatus({loginSuccess:true})&&r.login_revision===loginRevision){
+  if(await onStatus({loginSuccess:true,revision:r.login_revision})&&r.login_revision===loginRevision){
     toast('登录成功: '+((r.info&&r.info.reader_name)||who||''));
   }
 }
@@ -5023,9 +5024,13 @@ async function continueCodeChallenge(result,payload,isCurrent){
     body:JSON.stringify(Object.assign({},payload,{geetest:proof}))});
 }
 let passwordInputVersion=0,resetInputVersion=0;
+function cancelResendTimer(button){
+  if(button._resendTimer!=null)clearInterval(button._resendTimer);
+  button._resendTimer=null;button._resendTick=null;
+}
 function stopResend(button,label){
-  if(button._resendTimer)clearInterval(button._resendTimer);
-  button._resendTimer=null;button.disabled=false;button.textContent=label;
+  cancelResendTimer(button);
+  button.disabled=false;button.textContent=label;
 }
 function invalidatePasswordCode(){
   ++passwordInputVersion;
@@ -5034,17 +5039,27 @@ function invalidatePasswordCode(){
   stopResend($('#btn-pwd-resend'),'重发');
 }
 const resetSends=new Map();
+function resetName(){
+  const value=$('#reset-name').value.trim();
+  if(value.includes('@'))return value;
+  const compact=value.replace(/\s+/g,'');
+  const mainland=compact.match(/^(?:\+?86)?(1\d{10})$/);
+  if(mainland)return '1-'+mainland[1];
+  return /^[1-9]\d{0,5}-\d{4,15}$/.test(compact)?compact:value;
+}
 function resetTarget(){
   // 与服务端共用登录版本、目标和协议。传输方式及设备显示设置不改变发码目标。
-  return JSON.stringify([loginRevision,$('#reset-name').value.trim(),_ver()]);
+  return JSON.stringify([loginRevision,resetName(),_ver()]);
 }
+let resetFormTarget;
 function syncResetSend(){
+  resetFormTarget=resetTarget();
   const now=Date.now(),button=$('#btn-reset-code');
   for(const [id,send] of resetSends)if(send.until&&send.until<=now)resetSends.delete(id);
-  const send=resetSends.get(resetTarget());
+  const send=resetSends.get(resetFormTarget);
   stopResend(button,'获取验证码');
   if(!send)return;
-  if(send.until)startResend(button,'获取验证码',(send.until-now)/1000);
+  if(send.until)startResendUntil(button,'获取验证码',send.until);
   else{button.disabled=true;button.textContent='发送中…';}
 }
 function invalidateResetCode(){
@@ -5058,7 +5073,10 @@ function invalidateVerificationInputs(){
 }
 $('#pwd-name').addEventListener('input',invalidatePasswordCode);
 $('#pwd-pass').addEventListener('input',invalidatePasswordCode);
-$('#reset-name').addEventListener('input',()=>{invalidateResetCode();syncResetSend();});
+$('#reset-name').addEventListener('input',()=>{
+  if(resetFormTarget!==resetTarget())invalidateResetCode();
+  syncResetSend();
+});
 function passwordContext(sending=false){
   const version=passwordInputVersion;
   const read=()=>authPayload({login_name:$('#pwd-name').value.trim(),password:$('#pwd-pass').value,ver_code:sending?'':$('#pwd-code').value.trim()});
@@ -5103,7 +5121,7 @@ function resetPanel(show){
 $('#btn-forgot-password').onclick=()=>resetPanel(true);
 $('#btn-reset-cancel').onclick=()=>resetPanel(false);
 $('#btn-reset-code').onclick=async()=>{
-  const name=$('#reset-name').value.trim();
+  const name=resetName();
   if(!name){toast('请填写手机号或邮箱');return;}
   const target=resetTarget(),pending=resetSends.get(target);
   if(pending&&(!pending.until||pending.until>Date.now())){syncResetSend();return;}
@@ -5129,16 +5147,16 @@ $('#btn-reset-code').onclick=async()=>{
   }
 };
 $('#btn-reset-submit').onclick=async()=>{
-  const name=$('#reset-name').value.trim(), code=$('#reset-code').value.trim(), pass=$('#reset-pass').value, confirm=$('#reset-pass-confirm').value, b=$('#btn-reset-submit');
+  const name=resetName(), code=$('#reset-code').value.trim(), pass=$('#reset-pass').value, confirm=$('#reset-pass-confirm').value, b=$('#btn-reset-submit');
   if(!name||!code||!pass){toast('请填写完整的改密信息');return;} if(pass!==confirm){toast('两次输入密码不一致');return;}
   const send=resetSends.get(resetTarget());
   if(send&&!send.until){toast('验证码正在发送，请稍候再提交');return;}
   const version=resetInputVersion;
-  const current=()=>version===resetInputVersion&&$('#reset-name').value.trim()===name&&
+  const current=()=>version===resetInputVersion&&resetName()===name&&
     $('#reset-code').value.trim()===code&&$('#reset-pass').value===pass&&$('#reset-pass-confirm').value===confirm;
   b.disabled=true;b.textContent='提交中…';
   try{const r=await authApi('/api/online/password_reset/modify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(authPayload({login_name:name,ver_code:code,new_password:pass,confirm_password:confirm}))});
-    if(!r||typeof r.ok!=='boolean'||r.change_uncertain===true){
+    if(!r||typeof r.ok!=='boolean'||r.change_uncertain===true||r.ok&&r.password_changed!==true){
       await loginFailed({name:'ApiResponseError'},'密码修改',current());return;
     }
     if(!r.ok)throw new Error(r.error||'密码修改失败');
@@ -5148,8 +5166,16 @@ $('#btn-reset-submit').onclick=async()=>{
     // The password is already changed even when auto-login failed. Report the
     // real state instead of a misleading failure so the user does not retry
     // with a verify code that has already been consumed.
-    if(r.password_changed&&r.auto_login===false){toast(prefix+(r.message||'密码修改成功，但自动登录失败，请用新密码登录'));await onStatus({});return;}
-    toast(prefix+(r.message||'密码修改成功，已自动登录'));await onStatus({loginSuccess:true});
+    const autoLogin=r.auto_login===true;
+    let loggedIn=false;
+    try{
+      loggedIn=await onStatus({loginSuccess:autoLogin,revision:r.login_revision});
+    }catch{
+      // A later status error cannot undo the confirmed change or justify resubmission.
+      loggedIn=false;
+    }
+    if(r.auto_login===false){toast(prefix+(r.message||'密码修改成功，但自动登录失败，请用新密码登录'));return;}
+    toast(prefix+(autoLogin&&loggedIn&&r.login_revision===loginRevision?'密码修改成功，已自动登录':'密码修改成功，请核对当前登录状态'));
   }catch(e){await loginFailed(e,'密码修改',current());}finally{b.disabled=false;b.textContent='修改密码';}
 };
 $('#btn-pwd-resend').onclick=async()=>{
@@ -5179,13 +5205,27 @@ $('#btn-pwd-resend').onclick=async()=>{
   }
 };
 function startResend(btn,idleText,seconds){
-  if(btn._resendTimer) clearInterval(btn._resendTimer);
-  btn.disabled=true; let n=Math.ceil(Math.max(1,Math.min(120,Number(seconds)||60))); btn.textContent=n+'s';
-  btn._resendTimer=setInterval(()=>{ n--; btn.textContent=n+'s'; if(n<=0){clearInterval(btn._resendTimer);btn._resendTimer=null;btn.disabled=false;btn.textContent=idleText||'重发';} },1000);
+  const duration=Math.max(1,Math.min(120,Number(seconds)||60));
+  startResendUntil(btn,idleText,Date.now()+duration*1000);
+}
+function startResendUntil(btn,idleText,until){
+  cancelResendTimer(btn);
+  function tick(){
+    // 后台计时器可能暂停，切换号码或重发后也可能收到旧回调。
+    if(btn._resendTick!==tick)return;
+    const remaining=Math.ceil((until-Date.now())/1000);
+    if(remaining>0){btn.textContent=remaining+'s';return;}
+    cancelResendTimer(btn);
+    btn.disabled=btn===$('#btn-send-code')&&phoneSmsBusy;
+    btn.textContent=idleText;
+  }
+  btn.disabled=true;btn._resendTick=tick;
+  btn._resendTimer=setInterval(tick,1000);
+  tick();
 }
 // ===== 独立手机号短信登录 =====
 let phoneSmsPending=null,phoneInputVersion=0,phoneSmsUnconfirmed=null;
-let phoneSmsBusy=false;
+let phoneSmsBusy=false,phoneSendKey=null;
 function normalizePhoneSmsNumber(value){
   var select=document.getElementById('phone-area'), option=select.options[select.selectedIndex];
   var area=select.value, code=option.dataset.code||'86';
@@ -5203,12 +5243,18 @@ function phoneSmsContext(){
   const payload=authPayload({phone_number:normalized,consent:true});
   return {payload:payload,key:JSON.stringify([phoneInputVersion,payload])};
 }
+function phoneNumberEdited(){
+  // 发码中、待查询和已发码都使用同一个规范化目标，改动后再改回也不能恢复旧会话。
+  if(phoneSendKey!==null&&phoneSmsCurrent(phoneSendKey))return;
+  invalidatePhoneSms();
+}
 function invalidatePhoneSms(){
+  phoneSendKey=null;
   ++phoneInputVersion;
   phoneSmsPending=null;phoneSmsUnconfirmed=null;
   const code=$('#code-val');if(code)code.value='';
   const send=$('#btn-send-code');
-  if(send&&send._resendTimer){clearInterval(send._resendTimer);send._resendTimer=null;}
+  if(send&&send._resendTick)cancelResendTimer(send);
   if(send&&!phoneSmsBusy){send.disabled=false;send.textContent='获取验证码';}
 }
 function phoneSmsCurrent(key,code){
@@ -5218,6 +5264,15 @@ function phoneSmsCurrent(key,code){
 function phonePost(url,body){
   return authApi(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 }
+function hasPhoneSession(result){
+  return result&&typeof result.sms_session_id==='string'&&/^\S+$/.test(result.sms_session_id);
+}
+function hasPhoneSendReceipt(result){
+  return hasPhoneSession(result)&&(
+    (result.ok===true&&result.code_sent===true&&result.send_uncertain!==true)||
+    (result.ok===false&&result.send_uncertain===true&&result.code_sent===false)
+  );
+}
 async function checkPhoneSend(context){
   const request=phoneSmsUnconfirmed;
   if(!request||request.key!==context.key)return null;
@@ -5226,7 +5281,7 @@ async function checkPhoneSend(context){
     result=await phonePost('/api/online/phone/send_status',{...context.payload,sms_request_id:request.id});
   }catch(e){return null;}
   if(request!==phoneSmsUnconfirmed||!phoneSmsCurrent(context.key))return null;
-  if(!result||!result.sms_session_id||(!result.code_sent&&!result.send_uncertain))return null;
+  if(!hasPhoneSendReceipt(result))return null;
   phoneSmsPending={key:context.key,id:result.sms_session_id};
   phoneSmsUnconfirmed=null;
   return result;
@@ -5237,8 +5292,11 @@ async function submitPhoneSms(url,payload,key,code){
   async function post(data){
     try{
       const result=await phonePost(url,data);
-      if(!code&&(!result||typeof result.ok!=='boolean'&&!result.need_geetest||
-          (result.code_sent||result.send_uncertain)&&!result.sms_session_id))throw new Error('发码回执不完整');
+      if(!code){
+        const challenge=result&&result.need_geetest===true&&hasPhoneSession(result);
+        const rejected=result&&result.ok===false&&!result.need_geetest&&!result.code_sent&&!result.send_uncertain;
+        if(!challenge&&!rejected&&!hasPhoneSendReceipt(result))throw new Error('发码回执不完整');
+      }
       return result;
     }catch(error){
       if(code||!phoneSmsCurrent(key)||error.status>=400&&error.status<500&&error.data&&error.data.ok===false)throw error;
@@ -5253,7 +5311,7 @@ async function submitPhoneSms(url,payload,key,code){
     if(code&&result.ok)return {syncLogin:true};
     throw new Error('手机号、协议或验证码已变化，请重新操作');
   }
-  if(result.sms_session_id){
+  if(hasPhoneSession(result)){
     phoneSmsPending={id:result.sms_session_id,key:key};
     body.sms_session_id=result.sms_session_id;
   }
@@ -5267,7 +5325,7 @@ async function submitPhoneSms(url,payload,key,code){
       if(code&&result.ok)return {syncLogin:true};
       throw new Error('手机号、协议或验证码已变化，请重新操作');
     }
-    if(result.sms_session_id)phoneSmsPending={id:result.sms_session_id,key:key};
+    if(hasPhoneSession(result))phoneSmsPending={id:result.sms_session_id,key:key};
     if(result.need_geetest)throw new Error('人机验证未被接受，请重新操作');
   }
   return result;
@@ -5276,6 +5334,7 @@ $('#btn-send-code').onclick=async()=>{
   const button=$('#btn-send-code');if(phoneSmsBusy||button.disabled)return;
   let context;
   try{context=phoneSmsContext();}catch(e){toast(e.message);return;}
+  phoneSendKey=context.key;
   const payload=context.payload;
   // 手动重发通过手机号与协议恢复有效会话，过期会话交给后端重建。
   // 极验重试和验证码登录仍要使用本次请求对应的会话 ID。
@@ -5348,7 +5407,7 @@ $('#btn-code-login').onclick=async()=>{
     if(!send._resendTimer){send.disabled=false;send.textContent=phoneSmsUnconfirmed?'查询发送结果':'获取验证码';}
   }
 };
-$('#code-name').addEventListener('input',invalidatePhoneSms);
+$('#code-name').addEventListener('input',phoneNumberEdited);
 document.getElementById('phone-area').addEventListener('change',invalidatePhoneSms);
 $('#on-ver').addEventListener('input',invalidateVerificationInputs);
 $('#phone-sms-consent').addEventListener('change',invalidatePhoneSms);
@@ -5803,6 +5862,9 @@ $('#chap-select-all').onclick=function(){
 function checkedChapterIds(){
   return Array.from($('#chap-list').querySelectorAll('input[data-chapter-id]:checked'),x=>x.dataset.chapterId);
 }
+function selectionKey(book,ids){
+  return JSON.stringify([String(book),ids.slice().sort()]);
+}
 function selectionOutcome(task){
   if(task.status==='missing')return '队列中已找不到原任务，请先核对下载历史和成品。';
   const result=task.result;
@@ -5819,25 +5881,24 @@ function selectionOutcome(task){
 function showRecoveredSelection(tasks,started){
   const button=$('#chap-modal-ok'),recoveries=button._recovered;
   if(!recoveries)return;
-  const active=String(_chapModalBid);
+  const active=selectionKey(_chapModalBid,checkedChapterIds());
   if(tasks){
     // Only a successful poll started after the acknowledgement can establish absence.
     let changed=false;
-    for(const [book,entry] of recoveries){
-      if(entry.revision!==loginRevision){recoveries.delete(book);continue;}
+    for(const [key,entry] of recoveries){
+      if(entry.revision!==loginRevision){recoveries.delete(key);continue;}
       if(started&&!started.has(entry))continue;
       const old=entry.task;
       if(old.status==='done'||old.status==='error')continue;
       const update=tasks.find(t=>t.task_id===old.task_id);
       if((update?update.status:'missing')===old.status)continue;
       entry.task=update||{task_id:old.task_id,status:'missing'};
-      if(book===active)changed=true;
+      if(key===active)changed=true;
     }
     if(!changed)return;
   }
   const previous=recoveries.get(active);
-  if(!previous||previous.revision!==loginRevision||!_chapSelectionData||
-     JSON.stringify(checkedChapterIds().sort())!==previous.ids)return;
+  if(!previous||previous.revision!==loginRevision||!_chapSelectionData)return;
   const feedback=$('#chap-feedback');
   delete button._retrySelection;
   if(previous.task.status==='done'||previous.task.status==='missing'){
@@ -5878,13 +5939,17 @@ $('#chap-modal-ok').onclick=async function(){
   try{
     await onlineDownload(bid,'',name,chapterIds,task=>{
       if(loginRevision!==revision)return;
-      const book=String(bid);
       if(task){
         if(!button._recovered)button._recovered=new Map();
-        button._recovered.set(book,{revision,ids:JSON.stringify(chapterIds.slice().sort()),task});
+        // A delayed reply for another selection must not displace the visible task.
+        const key=selectionKey(bid,chapterIds);
+        button._recovered.set(key,{revision,task});
       }
       if(unchanged())closeChapModal();
-      else if(task)showRecoveredSelection();
+      else if(task&&selectionKey(bid,chapterIds)===selectionKey(_chapModalBid,checkedChapterIds())){
+        // Another range's acknowledgement cannot invalidate an open retry confirmation.
+        showRecoveredSelection();
+      }
     },report);
   }finally{
     if(seq===_chapSeq&&serial===$('#chap-list')._selectionSerial){
@@ -6189,6 +6254,10 @@ function syncPageActivity(){
     pauseDlSheetVisuals();
     clearTimeout(uiRevisionTimer);uiRevisionTimer=null;
   }else{
+    for(const selector of ['#btn-pwd-resend','#btn-reset-code','#btn-send-code']){
+      const btn=$(selector);
+      if(btn&&btn._resendTick)btn._resendTick();
+    }
     if(loginRetryAt)loginRetryAt=Date.now();
     resumePausedPolls();checkUiRevision();
   }

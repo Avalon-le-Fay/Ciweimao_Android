@@ -5,15 +5,22 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.parser.Parser
 
+internal const val CHAPTER_BODY_END = "<!--cwm-body-end-->"
+
 internal data class ChapterBodyContent(val text: String, val imageUrls: Set<String>)
 
 private val authorNote = Regex("""(?m)^[\t\p{Zs}]*——作者的话——[\t\p{Zs}]*\r?$""")
 private val invisible = Regex("""[\p{Cf}\u034F\uFE00-\uFE0F\uFFFD]""")
 
+internal fun chapterNoteRange(raw: String): IntRange? =
+    if ("——作者的话——" in raw) authorNote.find(raw)?.range else null
+
+internal fun chapterMainBody(raw: String): String =
+    chapterNoteRange(raw)?.let { raw.substring(0, it.first) } ?: raw
+
 /** Inspect only the main body. An author's note cannot replace a missing chapter. */
 internal fun chapterBodyContent(raw: String): ChapterBodyContent {
-    val note = if ("——作者的话——" in raw) authorNote.find(raw) else null
-    val body = if (note == null) raw else raw.substring(0, note.range.first)
+    val body = chapterMainBody(raw)
     if ('<' !in body) {
         val text = if ('&' in body) Parser.unescapeEntities(body, false) else body
         return ChapterBodyContent(visibleText(text), emptySet())
@@ -39,10 +46,12 @@ private val BODY_TAGS = setOf(
 
 // Angle-bracket dialogue and game status labels are ordinary prose. Protect
 // them before HTML parsing so names such as <NPC> and <HP:100> survive.
+internal fun isProseTag(name: String) = name.lowercase() !in BODY_TAGS
+
 internal fun parseChapterBody(raw: String): Document {
     val text = XML_ILLEGAL.replace(replaceBookTags(raw), "")
     val markup = TAG_START.replace(text) { match ->
-        if (match.groupValues[1].lowercase() in BODY_TAGS) match.value else "&lt;" + match.value.drop(1)
+        if (!isProseTag(match.groupValues[1])) match.value else "&lt;" + match.value.drop(1)
     }
     return Jsoup.parseBodyFragment(markup).apply {
         select("script,style,iframe,object,embed").remove()
@@ -50,7 +59,7 @@ internal fun parseChapterBody(raw: String): Document {
     }
 }
 
-private fun replaceBookTags(raw: String): String {
+internal fun replaceBookTags(raw: String): String {
     val output = StringBuilder(raw.length)
     var cursor = 0
     while (cursor < raw.length) {

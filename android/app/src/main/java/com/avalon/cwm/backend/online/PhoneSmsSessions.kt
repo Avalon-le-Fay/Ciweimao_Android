@@ -4,6 +4,8 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import org.json.JSONObject
 
+internal class SmsSessionExpired : IllegalStateException("短信会话已过期，请重新获取验证码")
+
 /** Independent, bounded SMS prelogin sessions. Tokens stay server-side in memory;
  * OTP values are not retained in the session or written to disk.
  * A successful login identity is cached until account activation succeeds, so a
@@ -65,7 +67,7 @@ internal class PhoneSmsSessions(
         var existing = if (sessionId.isBlank()) entries.entries.firstOrNull {
             it.value.binding == binding && it.value.revision == config.loginRevision
         } else entries.entries.firstOrNull { it.key == sessionId }
-        if (existing == null && (sessionId.isNotBlank() || restart)) error("短信会话已过期，请重新获取验证码")
+        if (existing == null && (sessionId.isNotBlank() || restart)) throw SmsSessionExpired()
         if (existing != null) {
             val previous = existing.value
             require(previous.binding == binding && previous.revision == config.loginRevision) {
@@ -153,7 +155,7 @@ internal class PhoneSmsSessions(
         requireCurrent(config.loginRevision)
         require(Regex("[0-9]{4,8}").matches(code)) { "请输入 4–8 位短信验证码" }
         prune()
-        val entry = entries[sessionId] ?: error("短信会话已过期，请重新获取验证码")
+        val entry = entries[sessionId] ?: throw SmsSessionExpired()
         require(entry.revision == config.loginRevision &&
             entry.binding == binding(CiweimaoAuth.normalizeLatestPhoneNumber(phone), config)) {
             "登录状态、手机号或协议已变化，请重新获取短信验证码"

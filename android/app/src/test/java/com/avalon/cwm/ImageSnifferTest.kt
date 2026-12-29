@@ -65,6 +65,21 @@ class ImageSnifferTest {
     }
 
     @Test
+    fun avifMetadataAndSizeAloneDoNotProveThereArePixels() {
+        val empty = validAvif()
+        val dataStart = String(empty, Charsets.ISO_8859_1).indexOf("mdat") + 4
+        empty.fill(0, dataStart)
+        val invalidMeta = validAvif()
+        val item = String(invalidMeta, Charsets.ISO_8859_1).indexOf("iloc")
+        invalidMeta[item - 4] = 127
+        val tiny = bytes(0,0,0,16) + ascii("ftypavif") + ByteArray(4) +
+            bytes(0,0,0,24) + ascii("meta") + ByteArray(16) + bytes(0,0,0,9) + ascii("mdat") + bytes(1)
+        for (payload in listOf(empty, tiny, invalidMeta)) {
+            assertThrows(IllegalArgumentException::class.java) { sniff(payload) }
+        }
+    }
+
+    @Test
     fun truncatedAndInternallyDamagedFramesAreRejected() {
         for (image in listOf(validGif(), validPng(), validJpeg(), validWebp(), validAvif())) {
             for (cut in listOf(1, image.size / 2)) {

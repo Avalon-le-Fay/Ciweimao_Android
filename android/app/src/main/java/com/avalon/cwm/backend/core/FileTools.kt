@@ -202,6 +202,10 @@ object FileTools {
 
     fun sha256(value: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
+        return hexDigest(bytes)
+    }
+
+    internal fun hexDigest(bytes: ByteArray): String {
         // Avoid a Formatter per byte while recording thousands of chapters.
         val hex = "0123456789abcdef"
         return buildString(bytes.size * 2) {
@@ -213,14 +217,18 @@ object FileTools {
         }
     }
 
-    internal fun digest(file: File): ByteArray {
+    internal fun digest(file: File): ByteArray = digest(file, Long.MAX_VALUE)
+
+    internal fun digest(file: File, limit: Long): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val length = input.read(buffer)
+            var left = limit
+            while (left > 0) {
+                val length = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                 if (length < 0) break
                 digest.update(buffer, 0, length)
+                left -= length
             }
         }
         return digest.digest()

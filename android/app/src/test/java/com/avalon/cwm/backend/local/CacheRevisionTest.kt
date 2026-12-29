@@ -139,11 +139,11 @@ class CacheRevisionTest {
         val ids = listOf("11")
         assertThrows(IllegalArgumentException::class.java) { repo.planDelete(ids, current.revision) }
         assertThrows(IllegalArgumentException::class.java) { repo.deleteLocalBooks(ids, current.revision) }
-        // Stand in for Android SQLite by stopping at the private database preparation.
-        val error = assertThrows(IllegalArgumentException::class.java) {
-            repo.deleteLocalBooks(ids, current.revision, localOnly = true)
-        }
-        assertTrue(error.message.orEmpty().contains("数据库为空"))
+        val result = repo.deleteLocalBooks(ids, current.revision, localOnly = true)
+        assertTrue(result.getBoolean("database_unavailable"))
+        assertFalse(result.getBoolean("source_deleted"))
+        assertFalse(paths.data.resolve("11").exists())
+        assertFalse(paths.database.exists())
         assertEquals("chapter", source.books.resolve("12/42").readText())
     }
 

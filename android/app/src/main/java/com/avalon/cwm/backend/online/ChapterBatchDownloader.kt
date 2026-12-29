@@ -182,6 +182,10 @@ class ChapterBatchDownloader(
                                 throw error
                             } catch (error: CiweimaoAuthException) {
                                 throw error
+                            } catch (error: InterruptedException) {
+                                throw error
+                            } catch (error: java.util.concurrent.CancellationException) {
+                                throw error
                             } catch (error: Exception) {
                                 if (error is CiweimaoApiException && error.code == "310017") throw error
                                 failure = chapterFailure(error)
@@ -199,7 +203,7 @@ class ChapterBatchDownloader(
                                         failure = when (response?.status) {
                                             "ok", "locked", "pending" -> null
                                             "empty" -> ChapterFailure.EMPTY
-                                            else -> failure
+                                            else -> response?.failure ?: failure
                                         },
                                     ),
                                 )

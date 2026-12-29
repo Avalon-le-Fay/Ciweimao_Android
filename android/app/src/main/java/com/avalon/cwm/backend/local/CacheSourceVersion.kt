@@ -160,6 +160,7 @@ internal data class CacheEntryVersion(val content: String, val version: String)
 
 private fun cacheEntryVersion(
     root: File, checkActive: () -> Unit, checkedFiles: Set<String>? = null, original: File? = null,
+    checkChapter: ((File, ByteArray) -> Unit)? = null,
 ): CacheEntryVersion {
     val digest = MessageDigest.getInstance("SHA-256")
     val timestamps = MessageDigest.getInstance("SHA-256")
@@ -185,6 +186,9 @@ private fun cacheEntryVersion(
             require(entry.isFile) { "原来源文件不可用" }
             digest.update(attributes.put(entry.length()).toString().toByteArray())
             val bytes = FileTools.digest(entry)
+            if (checkChapter != null && entry != root && chapterFileId(entry.name) != null) {
+                checkChapter(entry, bytes)
+            }
             if (original != null && (root == entry || chapterFileId(entry.name) != null)) {
                 val source = if (root == entry) original else File(original, entry.name)
                 require(source.hasCacheContent() && !FileTools.isSymbolicLink(source) &&
@@ -207,6 +211,7 @@ internal fun importedBookVersions(
     books: File, keys: File, files: Map<String, Set<String>>, records: Map<String, String>,
     checkActive: () -> Unit, verified: Map<File, CacheEntryVersion> = emptyMap(),
     original: WritableCacheSource? = null,
+    checkChapter: ((File, ByteArray) -> Unit)? = null,
 ): JSONObject {
     val byChapter = mutableMapOf<String, MutableList<File>>()
     for (key in keys.checkedChildren()) {
@@ -222,7 +227,7 @@ internal fun importedBookVersions(
     val message = "复制期间章节或密钥已变化，请停止写入后重新导入"
     val result = JSONObject()
     fun content(file: File, source: File?): String =
-        (verified[file] ?: cacheEntryVersion(file, checkActive, original = source)).content
+        (verified[file] ?: cacheEntryVersion(file, checkActive, original = source, checkChapter = checkChapter)).content
     for ((id, names) in files) {
         checkActive()
         val book = original?.books?.let { File(it, id) }

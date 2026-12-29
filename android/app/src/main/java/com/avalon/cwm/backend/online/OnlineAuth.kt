@@ -376,8 +376,16 @@ internal object PasswordResetSessions {
         }
     }
 
-    private fun key(name: String, config: CiweimaoClientConfig) =
-        Triple(config.loginRevision, name, config.appVersion)
+    private fun key(name: String, config: CiweimaoClientConfig): Triple<String, String, String> {
+        val target = name.trim()
+        val identity = if ('@' in target) target else try {
+            CiweimaoAuth.normalizeLatestPhoneNumber(target)
+        } catch (_: IllegalArgumentException) {
+            // Keep incomplete form inputs distinct. Dispatch validates the number.
+            target
+        }
+        return Triple(config.loginRevision, identity, config.appVersion)
+    }
 
     @Synchronized
     fun get(

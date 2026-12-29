@@ -262,6 +262,7 @@ class OnlineAccountRepository internal constructor(
 }
 
 fun stableOnlineError(error: Throwable): String = when (error) {
+    is SmsSessionExpired -> error.message.orEmpty()
     is CiweimaoHttpException -> when (error.kind) {
         "timeout" -> error.message.orEmpty().ifBlank { "接口连接超时" }
         "network" -> error.message.orEmpty().ifBlank { "接口连接失败" }

@@ -8,6 +8,7 @@ import com.avalon.cwm.backend.online.latest.LatestCdn
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.parser.Parser
+import java.io.IOException
 
 /** Read the catalogue shape used by each protocol generation. */
 fun CiweimaoClient.getToc(bookId: String): JSONArray {
@@ -107,25 +108,30 @@ fun CiweimaoClient.getChapterText(chapterId: String): ChapterTextResult {
         "chapter/get_cpt_ifm",
         mapOf("chapter_id" to chapterId, "chapter_command" to command),
     ).optJSONObject("data")?.optJSONObject("chapter_info") ?: JSONObject()
-    val title = cleanChapterTitle(info.optString("chapter_title"))
-    val access = ChapterAccess.from(info.opt("is_paid"), info.opt("auth_access"))
-    if (access == ChapterAccess.LOCKED) return ChapterTextResult(title, null, "locked")
+    return parseLegacyChapter(chapterId, info) { encrypted ->
+        CiweimaoCrypto.decryptOnlineResponse(encrypted, command)
+    }
+}
 
-    val encrypted = info.optString("txt_content")
-    if (encrypted.isEmpty()) return ChapterTextResult(title, null, "empty")
-    var text = try {
-        CiweimaoCrypto.decryptOnlineResponse(encrypted, command).decodeToString(throwOnInvalidSequence = true)
+internal fun parseLegacyChapter(
+    chapterId: String,
+    info: JSONObject,
+    decrypt: (String) -> ByteArray,
+): ChapterTextResult {
+    if (info.has("chapter_id") && info.opt("chapter_id")?.toString() != chapterId) {
+        throw CiweimaoDecryptException("章节 ID 与请求不符")
+    }
+    val title = cleanChapterTitle((info.opt("chapter_title") as? String).orEmpty())
+    unavailableChapter(title, info)?.let { return it }
+
+    val encrypted = info.opt("txt_content") as? String
+    if (encrypted.isNullOrBlank()) return ChapterTextResult(title, null, "empty")
+    val text = try {
+        decrypt(encrypted).decodeToString(throwOnInvalidSequence = true)
     } catch (error: Throwable) {
         throw CiweimaoDecryptException("章节正文解密失败", error)
     }
-    text = normalizeChapterText(text)
-    unavailableBody(text)?.let { return ChapterTextResult(title, null, it) }
-
-    val authorSay = normalizeChapterText(info.optString("author_say").trim())
-    if (authorSay.isNotEmpty()) {
-        text = text.trimEnd() + AUTHOR_NOTE_SEPARATOR + authorSay
-    }
-    return ChapterTextResult(title, text, "ok")
+    return chapterBody(title, text, info)
 }
 
 fun CiweimaoClient.getChapterDownloadCommand(
@@ -172,6 +178,14 @@ fun CiweimaoClient.downloadChapterBatch(
         throw CiweimaoDecryptException("批量章节数据解密失败", error)
     }
 
+    return parseChapterBatch(chapterIds, infos) { url -> LatestCdn.fetchText(url, config.userAgent()) }
+}
+
+internal fun parseChapterBatch(
+    chapterIds: List<String>,
+    infos: JSONArray,
+    fetchText: (String) -> String,
+): Map<String, ChapterTextResult> {
     val requested = chapterIds.toHashSet()
     val results = linkedMapOf<String, ChapterTextResult>()
     for (index in 0 until infos.length()) {
@@ -180,51 +194,48 @@ fun CiweimaoClient.downloadChapterBatch(
         if (chapterId !in requested || chapterId in results) {
             throw CiweimaoException("章节响应包含未知或重复的章节，请重新下载")
         }
-        val blocked = when {
-            isUnreviewedChapterMeta(info.opt("chapter_title"), info.opt("is_valid")) -> "pending"
-            ChapterAccess.from(info.opt("is_paid"), info.opt("auth_access")) == ChapterAccess.LOCKED -> "locked"
-            else -> null
-        }
+        val title = (info.opt("chapter_title") as? String)?.let(::cleanChapterTitle)?.takeIf(String::isNotBlank)
+        val blocked = unavailableChapter(title, info)
         if (blocked != null) {
-            results[chapterId] = ChapterTextResult(null, null, blocked)
+            results[chapterId] = blocked
             continue
         }
-
-        var text = info.opt("txt_content") as? String ?: ""
-        var status = when {
-            text.isEmpty() -> "empty"
-            isReviewNotice(text) -> "pending"
-            else -> "ok"
-        }
-        if (status == "ok" &&
-            (text.startsWith("http://") || text.startsWith("https://"))
-        ) {
-            text = try {
-                LatestCdn.fetchText(text, config.userAgent())
-            } catch (error: Throwable) {
-                throw CiweimaoDecryptException("章节 CDN 读取失败", error)
+        val raw = (info.opt("txt_content") as? String).orEmpty()
+        val text = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            try {
+                fetchText(raw)
+            } catch (error: Exception) {
+                // Only this chapter depends on the CDN object. A failed request,
+                // invalid URL or malformed payload must not discard its siblings.
+                if (error !is IOException && error !is IllegalArgumentException) throw error
+                results[chapterId] = ChapterTextResult(title, null, "error", ChapterFailure.CDN)
+                continue
             }
-            text = normalizeChapterText(text)
-            status = unavailableBody(text) ?: "ok"
-        } else if (status == "ok") {
-            text = normalizeChapterText(text)
-            status = unavailableBody(text) ?: "ok"
-        }
-
-        if (status == "ok") {
-            val authorSay = normalizeChapterText(info.optString("author_say").trim())
-            if (authorSay.isNotEmpty()) {
-                text = text.trimEnd() + AUTHOR_NOTE_SEPARATOR + authorSay
-            }
-        }
-        results[chapterId] = ChapterTextResult(
-            title = cleanChapterTitle(info.optString("chapter_title"))
-                .takeIf(String::isNotBlank),
-            content = text.takeIf { status == "ok" },
-            status = status,
-        )
+        } else raw
+        results[chapterId] = chapterBody(title, text, info)
     }
     return results
+}
+
+// Review and permission status may have changed since the catalogue was read.
+// Check the actual response before decrypting content or following a CDN URL.
+private fun unavailableChapter(title: String?, info: JSONObject): ChapterTextResult? = when {
+    isUnreviewedChapterMeta(info.opt("chapter_title"), info.opt("is_valid")) -> ChapterTextResult(title, null, "pending")
+    ChapterAccess.from(info.opt("is_paid"), info.opt("auth_access")) == ChapterAccess.LOCKED ->
+        ChapterTextResult(title, null, "locked")
+    else -> null
+}
+
+private const val AUTHOR_NOTE_SEPARATOR = "\n\n\n——作者的话——\n\n"
+
+private fun chapterBody(title: String?, raw: String, info: JSONObject): ChapterTextResult {
+    var text = normalizeChapterText(raw)
+    unavailableBody(text)?.let { return ChapterTextResult(title, null, it) }
+    val authorSay = normalizeChapterText((info.opt("author_say") as? String).orEmpty().trim())
+    if (authorSay.isNotBlank()) {
+        text = text.trimEnd() + AUTHOR_NOTE_SEPARATOR + authorSay
+    }
+    return ChapterTextResult(title, text, "ok")
 }
 
 fun CiweimaoClient.completeChapterDownload() {
@@ -237,11 +248,17 @@ private val paragraphBreak = Regex("""</?p\b[^>]*>|<br\b[^>]*>""", RegexOption.I
 private val imageTag = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
 
 internal fun normalizeChapterText(value: String): String {
-    if (!paragraphBreak.containsMatchIn(value)) return value
-    return paragraphBreak.replace(value, "\n").lineSequence()
+    val normalized = if (!paragraphBreak.containsMatchIn(value)) value
+    else paragraphBreak.replace(value, "\n").lineSequence()
         .map { it.trim(' ', '\t') }
         .filter(String::isNotEmpty)
         .joinToString("\n")
+    // Escape a literal heading before joining the separate author_say field.
+    // The cache preserves entities and both TXT and EPUB decode them once.
+    if ("——作者的话——" !in normalized) return normalized
+    return normalized.lineSequence().joinToString("\n") { line ->
+        if (line.trim() == "——作者的话——") line.replaceFirst("—", "&#8212;") else line
+    }
 }
 
 internal fun onlinePlainText(value: String): String {
@@ -257,17 +274,12 @@ internal fun onlinePlainText(value: String): String {
     }
 }
 
-internal fun cleanChapterTitle(value: String): String =
-    value.replace(Regex("#[0-9A-Za-z]{3,8}$"), "").trim()
-
-private const val AUTHOR_NOTE_SEPARATOR = "\n\n\n——作者的话——\n\n"
-
 // Apply the same rules to resume files, freshly fetched text and the EPUB body.
 internal fun unavailableBody(value: String): String? = unavailableBody(chapterBodyContent(value))
 
 internal fun unavailableBody(body: ChapterBodyContent): String? = when {
     body.text.isBlank() && body.imageUrls.isEmpty() -> "empty"
-    isReviewNotice(body.text) -> "pending"
+    body.imageUrls.isEmpty() && isUnreviewedChapterBody(body.text) -> "pending"
     else -> null
 }
 

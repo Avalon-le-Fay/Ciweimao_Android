@@ -80,7 +80,10 @@ internal class OnlineRoutes(
             try {
                 statusClient = authClient(name, token, account, device.profile)
                 info = statusClient.checkLogin()
-                require(info.optionalString("reader_id").isNotBlank()) { "登录状态响应不完整，请重试" }
+                if (!matchesSavedReader(account.optionalString("reader_id"), info.optionalString("reader_id"))) {
+                    loggedIn = false
+                    info = JSONObject().put("error", "账号信息与已保存的登录不一致，请重新登录")
+                }
             } catch (error: Throwable) {
                 loggedIn = false
                 info = JSONObject()
@@ -553,6 +556,13 @@ internal class OnlineRoutes(
     } catch (error: Throwable) {
         HttpSupport.error(stableOnlineError(error))
     }
+}
+
+// A blank saved ID is possible for older accounts. An incomplete refresh
+// remains retryable and must not be presented as a different signed-in user.
+internal fun matchesSavedReader(saved: String, verified: String): Boolean {
+    require(verified.isNotBlank()) { "登录状态响应不完整，请重试" }
+    return saved.isBlank() || saved == verified
 }
 
 internal fun passwordChangeResponse(result: PasswordChange, activate: (JSONObject) -> JSONObject): JSONObject {

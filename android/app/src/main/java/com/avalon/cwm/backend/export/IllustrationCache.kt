@@ -13,6 +13,21 @@ internal class IllustrationCache(
 ) {
     private val byUrl by lazy { readUrlMap() }
 
+    // Recover the URL inventory of an old export only when every recorded
+    // attachment is still present in the new cache with exactly the same bytes.
+    fun retainedUrls(files: Map<String, String>): Set<String>? {
+        if (files.isEmpty()) return null
+        val retained = byUrl.filterValues { it.name in files }
+        if (retained.values.map { it.name }.toSet() != files.keys || retained.size != files.size) return null
+        return retained.keys.takeIf {
+            retained.values.all { entry ->
+                val file = File(previous, entry.name)
+                file.isFile && !FileTools.isSymbolicLink(file) &&
+                    FileTools.hexDigest(FileTools.digest(file)) == files[entry.name]
+            }
+        }
+    }
+
     fun read(url: String): ByteArray? {
         val entry = byUrl[url] ?: return null
         val file = File(previous, entry.name)
@@ -55,6 +70,7 @@ internal fun extractImageUrls(raw: String): List<String> {
     if (!raw.contains("<img", ignoreCase = true) && !raw.contains("<Book")) {
         return emptyList()
     }
-    val document = parseChapterBody(raw)
-    return document.select("img").map { it.attr("src").trim() }.distinct()
+    fun urls(fragment: String) = parseChapterBody(fragment).select("img").map { it.attr("src").trim() }
+    val note = chapterNoteRange(raw) ?: return urls(raw).distinct()
+    return (urls(raw.substring(0, note.first)) + urls(raw.substring(note.last + 1))).distinct()
 }

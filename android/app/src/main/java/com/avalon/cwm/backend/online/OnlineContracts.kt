@@ -17,53 +17,39 @@ const val CIWEIMAO_TRANSPORT_OKHTTP = "okhttp"
 const val CIWEIMAO_TRANSPORT_OFFICIAL_NATIVE = "official_native"
 
 val CIWEIMAO_AUTH_CODES = setOf("200100", "300001", "301001", "320001")
-val CIWEIMAO_UNREVIEWED_MARKERS = listOf(
+private val reviewNotices = setOf(
     "该章节未审核通过",
-    "该章节审核未通过",
     "本章节内容未审核通过",
+    "该章节审核未通过",
     "章节未审核通过",
-    "本章节审核未通过",
-    "本章节未审核通过",
-    "章节审核未通过",
     "章节未审核",
     "内容未审核通过",
-    "审核未通过",
     "审核不通过",
 )
 
-/**
- * A catalogue entry that is still awaiting review: either the list carries
- * is_valid == 0, or the server substitutes the "该章节未审核通过" placeholder
- * as the chapter title. Such chapters can neither be fetched nor bought.
- */
-fun isUnreviewedChapterMeta(title: Any?, isValid: Any?): Boolean {
-    if (isValid?.toString()?.trim() == "0") return true
-    val text = title?.toString()?.trim().orEmpty()
-    if (text.isEmpty()) return false
-    return isReviewNotice(text)
+private val titleSuffix = Regex("#[0-9A-Za-z]{3,8}$")
+private const val REVIEW_DECORATION = "【】[]（）()「」『』“”。.！!…"
+
+internal fun cleanChapterTitle(value: String): String = value.trim().replace(titleSuffix, "").trimEnd()
+
+// Only normalize the comparison copy. Keep the catalogue title intact for TXT and EPUB.
+// An invalid record and an explicit review notice are independent reasons to skip a chapter.
+fun isUnreviewedChapterMeta(title: Any?, isValid: Any?): Boolean =
+    isValid?.toString()?.trim() == "0" || (title is String && recognizedReviewTitle(title) != null)
+
+internal fun recognizedReviewTitle(text: String): String? {
+    if ('审' !in text) return null
+    val bare = text.trim { it.isWhitespace() || it in REVIEW_DECORATION }
+    val compact = cleanChapterTitle(bare).filterNot { it.isWhitespace() }.trim { it in REVIEW_DECORATION }
+    val notice = compact.replaceFirst(chapterNumberPrefix, "").trim { it in REVIEW_DECORATION }
+    return compact.takeIf { notice in reviewNotices }
 }
 
-private val noticePrefix = Regex("""^(?:第?[〇零一二三四五六七八九十百千两0-9]{1,12}[章节回.、:：]?)?[\[【（(]*""")
-
-private val noticeSeparators = Regex("""[。.!！,，、；;】\])）]+""")
-
-internal fun isReviewNotice(value: String): Boolean {
-    if (value.length > 512) return false
-    // Remove the optional leading number once. A separate line of digits after
-    // a notice may itself be the story and cannot be discarded as a prefix.
-    val text = value.filterNot(Char::isWhitespace).replaceFirst(noticePrefix, "")
-    var found = false
-    for (part in text.split(noticeSeparators)) {
-        if (part.isEmpty() || (found && (part == "请稍后再试" || part == "请稍后重试"))) continue
-        var rest = part.replaceFirst(noticePrefix, "")
-        if (rest.isEmpty()) return false
-        while (rest.isNotEmpty()) {
-            val marker = CIWEIMAO_UNREVIEWED_MARKERS.firstOrNull { rest.startsWith(it) } ?: return false
-            rest = rest.drop(marker.length)
-            found = true
-        }
-    }
-    return found
+// A short author's announcement can mention review without being a placeholder.
+internal fun isUnreviewedChapterBody(text: String): Boolean {
+    if ('审' !in text) return false
+    val compact = text.filterNot { it.isWhitespace() }.trim { it in REVIEW_DECORATION }
+    return compact in reviewNotices || reviewNotices.any { compact == it + it }
 }
 
 open class CiweimaoException(
@@ -190,8 +176,9 @@ data class CiweimaoClientConfig(
             .orEmpty()
 }
 
-data class ChapterTextResult(
+data class ChapterTextResult @JvmOverloads constructor(
     val title: String?,
     val content: String?,
     val status: String,
+    val failure: ChapterFailure? = null,
 )

@@ -1,5 +1,6 @@
 package com.avalon.cwm.backend.online
 
+import com.avalon.cwm.backend.server.matchesSavedReader
 import com.avalon.cwm.backend.server.passwordChangeResponse
 import org.json.JSONObject
 import org.junit.After
@@ -176,6 +177,25 @@ class LoginRecoveryTest {
         }
     }
 
+    @Test fun resetPhoneFormattingPreservesFormAndCooldownButNotOtherTargets() {
+        val compact = "2-123456"
+        val formatted = " 2-123 456 "
+        val original = CiweimaoAuth.PasswordResetSession(compact, "offline", "fixture")
+        PasswordResetSessions.get(compact, config, {}) { original }
+        PasswordResetSessions.dispatch(compact, config) {}
+        val again = PasswordResetSessions.sendOnce(formatted, config) { error("duplicate send") }
+        assertFalse(again.getBoolean("ok"))
+        for (different in listOf("2-123457", "3-123456", login)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PasswordResetSessions.modify(different, config) { error("wrong form") }
+            }
+        }
+        assertTrue(PasswordResetSessions.modify(formatted, config) {
+            assertSame(original, it)
+            JSONObject().put("code", CIWEIMAO_OK_CODE)
+        } is PasswordChange.Changed)
+    }
+
     private fun prepareReset() {
         PasswordResetSessions.get(login, config, { require(it == config.loginRevision) }) { CiweimaoAuth.PasswordResetSession(login, "fixture", "dummy") }
     }
@@ -338,5 +358,27 @@ class LoginRecoveryTest {
             PasswordResetSessions.dispatch(login, config) { JSONObject().put("code", CIWEIMAO_OK_CODE) }
         }
         assertTrue(reply.getBoolean("ok"))
+    }
+
+    @Test fun expiredSmsReportsTheRecoveryActionWithoutResendingOrExposingOtherFailures() {
+        val session = sms.sendCode(phone, config).getString("sms_session_id")
+        time += PhoneSmsSessions.TTL_MILLIS
+        for (failure in listOf(
+            assertThrows(SmsSessionExpired::class.java) { sms.login(session, phone, "123456", config) },
+            assertThrows(SmsSessionExpired::class.java) { sms.sendCode(phone, config, session) },
+            assertThrows(SmsSessionExpired::class.java) { sms.sendCode(phone, config, restart = true) },
+        )) assertEquals("短信会话已过期，请重新获取验证码", stableOnlineError(failure))
+        assertEquals("请求失败，请稍后重试", stableOnlineError(IllegalStateException("internal detail")))
+        assertEquals(0, checked)
+        assertEquals(1, sends)
+        assertNotEquals(session, sms.sendCode(phone, config).getString("sms_session_id"))
+        assertEquals(2, sends)
+    }
+
+    @Test fun loginStatusCannotShowADifferentReaderOrAnIncompleteResponse() {
+        assertTrue(matchesSavedReader("", "123"))
+        assertTrue(matchesSavedReader("123", "123"))
+        assertFalse(matchesSavedReader("123", "456"))
+        assertThrows(IllegalArgumentException::class.java) { matchesSavedReader("123", "") }
     }
 }

@@ -2,6 +2,7 @@ package com.avalon.cwm.backend.export
 
 import com.avalon.cwm.backend.core.FileTools
 import com.avalon.cwm.backend.core.JsonFiles
+import com.avalon.cwm.backend.core.RuntimePublication
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -23,25 +24,26 @@ internal class EpubChapters(
     val illustrationsKnown: Boolean = false,
     val cacheKind: String? = null,
     val cacheDigests: JSONObject? = null,
-    val pageCounts: Map<String, Int> = emptyMap(),
+    val pages: ChapterPages? = ChapterPages.EMPTY,
     val cachedImages: IllustrationCache? = null,
 ) {
+    val pageCounts: Map<String, Int>? get() = pages?.total
     val hasCompleteIds: Boolean get() = bookId != null && count > 0 && ids.size == count
 
     fun toJson(): JSONObject = JSONObject()
         .put("book_id", bookId ?: JSONObject.NULL)
         .put("missing_illustrations", "illustrations" in missingImages)
         .put("illustrations", JSONArray(illustrations))
-        .put("image_counts", JSONObject(pageCounts))
+        .also { pages?.writeTo(it) }
         .put("ids", JSONArray(ids)).put("count", count)
 
     fun checkReplacement(next: EpubChapters?) {
         checkNotNull(next) { "无法核对新成品的章节，已保留原成品" }
         checkReplacement(next.bookId, next.ids, next.count)
-        for ((id, pages) in pageCounts) {
-            check((next.pageCounts[id] ?: 0) >= pages) {
-                "章节 $id 插图不完整，已保留原成品，请稍后重试"
-            }
+        if (pages != null && pages.total.isNotEmpty()) {
+            val updated = checkNotNull(next.pages) { "无法核对新成品的章节插图，已保留原成品" }
+            val missing = pages.missingFrom(updated)
+            check(missing == null) { "章节 $missing 插图不完整，已保留原成品，请稍后重试" }
         }
     }
 
@@ -70,6 +72,8 @@ internal class EpubChapters(
     fun coversLegacy(previous: File, replacement: File, verifiedParts: Boolean = false): Boolean {
         if (!previous.isFile || FileTools.isSymbolicLink(previous)) return false
         fun bodies(file: File): List<String> = ZipFile(file).use { zip ->
+            val names = mutableSetOf<String>()
+            val originals = if (file == previous && verifiedParts) File(file.parentFile, "txt/${file.nameWithoutExtension}") else null
             zip.entries().asSequence().mapNotNull { entry ->
                 val match = chapter.matchEntire(entry.name) ?: return@mapNotNull null
                 if (match.groupValues[2] == "p") return@mapNotNull null
@@ -77,7 +81,7 @@ internal class EpubChapters(
                 val body = html.substringAfter("<body>", "").substringBefore("</body>", "")
                 if (body.endsWith("</h1><p>本章节内容未审核通过</p>")) return@mapNotNull null
                 check(body.isNotBlank()) { "无法核对旧版章节内容，请保留原件并另存" }
-                legacyFingerprint(body, zip, file == previous && verifiedParts)
+                legacyFingerprint(body, zip, originals, names)
             }.toList()
         }
         val old = bodies(previous)
@@ -90,11 +94,25 @@ internal class EpubChapters(
     // Compare the heading separately and keep each image in its reading position.
     // Only verified original chapter files justify interpreting escaped inline
     // formatting and the extra layer of entity escaping in older text-only pages.
-    private fun legacyFingerprint(html: String, zip: ZipFile, verifiedParts: Boolean): String {
-        val body = Jsoup.parseBodyFragment(html).body()
+    private fun legacyFingerprint(
+        html: String, zip: ZipFile, originals: File?, names: MutableSet<String>,
+    ): String {
+        var body = Jsoup.parseBodyFragment(html).body()
         val title = body.selectFirst("h1") ?: return FileTools.sha256(html)
         val heading = title.text()
         title.remove()
+        // Old illustrated pages parsed prose labels as elements and inserted
+        // whitespace around them. Restore only tokens found in the verified
+        // source, in order, preserving case and explicit closing labels.
+        if (originals != null) {
+            val name = FileTools.uniqueChapterName(FileTools.sanitizeName(heading), names)
+            if (body.getAllElements().any { it !== body && isProseTag(it.normalName()) }) {
+                val raw = checkNotNull(FileTools.readCachedText(File(originals, "$name.txt")))
+                val restored = restoreLabels(html, raw)
+                body = Jsoup.parseBodyFragment(restored).body()
+                body.selectFirst("h1")?.remove()
+            }
+        }
         val images = body.select("img")
         for (image in images) {
             val path = image.attr("src").removePrefix("../")
@@ -106,10 +124,37 @@ internal class EpubChapters(
             image.replaceWith(TextNode(" [\u0000${asset.size}:${asset.crc}\u0000] "))
         }
         var text = body.text()
-        if (verifiedParts && images.isEmpty()) {
-            text = Parser.unescapeEntities(legacyInline.replace(text, ""), false)
+        if (originals != null && images.isEmpty()) {
+            // The renderer puts del in a separate block, so preserve its
+            // word boundaries just as body.text() does on the new page.
+            val plain = legacyInline.replace(text) {
+                if (it.groupValues[1].equals("del", ignoreCase = true)) " " else ""
+            }
+            text = Parser.unescapeEntities(replaceBookTags(plain), false)
         }
         return FileTools.sha256("$heading\u0000" + whitespace.replace(text, " ").trim())
+    }
+
+    private fun restoreLabels(html: String, raw: String): String = buildString {
+        var copied = 0
+        var cursor = 0
+        for (tag in proseLabel.findAll(html)) {
+            if (!isProseTag(tag.groupValues[1])) continue
+            val start = raw.indexOf(tag.value, cursor, ignoreCase = true)
+            if (start < 0) continue // automatic closing tag
+            cursor = start + tag.value.length
+            var end = tag.range.first
+            if (start == 0 || !raw[start - 1].isWhitespace()) {
+                while (end > copied && html[end - 1].isWhitespace()) end--
+            }
+            append(html, copied, end)
+            append(escapeXml(raw.substring(start, cursor)))
+            copied = tag.range.last + 1
+            if (cursor == raw.length || !raw[cursor].isWhitespace()) {
+                while (copied < html.length && html[copied].isWhitespace()) copied++
+            }
+        }
+        append(html, copied, html.length)
     }
 
     private fun localBodies(epub: File): Map<String, Pair<String, String>>? {
@@ -132,16 +177,7 @@ internal class EpubChapters(
                 val name = FileTools.uniqueChapterName(FileTools.sanitizeName(title).ifBlank { id }, seenNames)
                 val body = FileTools.readCachedText(File(parts, "$name.txt")) ?: return null
                 whole.update("$title\n\n$body\n\n".toByteArray(Charsets.UTF_8))
-                val digest = MessageDigest.getInstance("SHA-256")
-                zip.getInputStream(entry).use { input ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val length = input.read(buffer)
-                        if (length < 0) break
-                        digest.update(buffer, 0, length)
-                    }
-                }
-                val value = digest.digest().joinToString("") { "%02x".format(it) } to FileTools.sha256(body)
+                val value = zip.digest(entry).joinToString("") { "%02x".format(it) } to FileTools.sha256(body)
                 val previous = bodies.put(id, value)
                 if (previous != null && previous != value) return null
             }
@@ -164,15 +200,79 @@ internal class EpubChapters(
             .filter { !it.isDirectory && "/images/" in it.name && !isCover(it.name) }
             .map { "${it.size}:${it.crc}" }.toList()
 
+        private fun ZipFile.digest(entry: ZipEntry): ByteArray {
+            val digest = MessageDigest.getInstance("SHA-256")
+            getInputStream(entry).use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            return digest.digest()
+        }
+
+        // Old EPUBs lack a reliable body/note boundary. A strict append can
+        // still be verified without the TXT. Compare chapter names (including
+        // IDs), content and the actual embedded assets at their original paths.
+        fun retainsChapters(previous: File, replacement: File, ids: Set<String>): Boolean {
+            if (ids.isEmpty() || listOf(previous, replacement).any { !it.isFile || FileTools.isSymbolicLink(it) })
+                return false
+            val seen = mutableSetOf<String>()
+            ZipFile(previous).use { old ->
+                ZipFile(replacement).use { next ->
+                    for (entry in old.entries()) {
+                        if (entry.isDirectory) continue
+                        val name = entry.name
+                        if ("/images/" in name && !isCover(name)) {
+                            val updated = next.getEntry(name) ?: return false
+                            if (entry.size != updated.size || !old.digest(entry).contentEquals(next.digest(updated)))
+                                return false
+                            continue
+                        }
+                        val match = chapter.matchEntire(name) ?: continue
+                        val (_, kind, id) = match.destructured
+                        if (kind != "c") continue
+                        if (!seen.add(id)) return false
+                        val updated = next.getEntry(name) ?: return false
+                        val initial = old.getInputStream(entry).bufferedReader().use { it.readText() }
+                        val current = next.getInputStream(updated).bufferedReader().use { it.readText() }
+                        if (initial != current && (CHAPTER_BODY_END in initial ||
+                                initial != current.replaceFirst(CHAPTER_BODY_END, ""))) return false
+                    }
+                }
+            }
+            return seen.toList() == ids.toList()
+        }
+
         // If only the TXT will remain, keep its identity before removing the EPUB.
         fun keepTextIndex(epub: File) {
             val output = requireNotNull(epub.parentFile)
             val stem = epub.nameWithoutExtension
             if (!File(output, "$stem.txt").isFile) return
-            // New publications already committed the TXT index with both formats.
-            // Rebuilding it from a damaged EPUB would destroy that evidence.
-            if (JsonFiles.readObject(FileTools.publicationInfo(output, stem))?.has("chapters_sha256") == true) return
             val cache = index(output, stem)
+            val marker = FileTools.publicationInfo(output, stem)
+            val info = JsonFiles.readObject(marker)
+            if (info?.has("chapters_sha256") == true) {
+                // Upgrade only a verified inventory. Never reconstruct a damaged
+                // index or discard its resume digests when deleting one format.
+                val raw = FileTools.readCachedText(cache) ?: return
+                if (FileTools.sha256(raw) != info.opt("chapters_sha256")) return
+                val data = JsonFiles.readObject(cache) ?: return
+                if (data.has("body_image_counts") && data.optBoolean("explicit_body_boundary")) return
+                val counts = local(output, stem)?.pages ?: return
+                if (counts.body == null || counts.total.isEmpty()) return
+                counts.writeTo(data)
+                val contents = data.toString()
+                val root = requireNotNull(output.parentFile)
+                RuntimePublication.publish(root, listOf(cache, marker)) { stage ->
+                    JsonFiles.writeTextAtomic(File(stage, cache.relativeTo(root).path), contents)
+                    JsonFiles.write(File(stage, marker.relativeTo(root).path),
+                        info.put("chapters_sha256", FileTools.sha256(contents)))
+                }
+                return
+            }
             val entry = read(epub)
             if (entry == null) {
                 check(!cache.exists() || cache.delete()) { "无法清理旧章节索引" }
@@ -205,16 +305,28 @@ internal class EpubChapters(
             val missing = if (value.optBoolean("missing_illustrations")) setOf("illustrations") else emptySet()
             val images = if (value.has("illustrations")) value.getJSONArray("illustrations") else JSONArray()
             val illustrations = List(images.length()) { images.getString(it) }
-            val pages = if (value.has("image_counts")) {
-                val stored = value.getJSONObject("image_counts")
-                stored.keys().asSequence().associateWith { key ->
-                    val n = stored.opt(key)
-                    check(key in ids && n is Int && n > 0) { error }
-                    n
+            val stored = ChapterPages.read(value, ids)
+            val pages = when {
+                stored?.body != null -> stored
+                value.has("illustrations") && illustrations.isEmpty() && stored?.total.isNullOrEmpty() -> ChapterPages.EMPTY
+                else -> {
+                    // A corrupt ZIP member must not prevent a separately verified
+                    // TXT from being rescued. Only trust the original publication.
+                    val recovered = if (epub.isFile) try {
+                        BookPublication.requireIntact(epub)
+                        read(epub)?.takeIf {
+                            it.bookId == id && it.ids == ids && it.count == count &&
+                                (!value.has("illustrations") || it.illustrations == illustrations) &&
+                                (stored == null || it.pageCounts == stored.total)
+                        }?.pages
+                    } catch (_: java.io.IOException) {
+                        null
+                    } catch (_: IllegalStateException) {
+                        null
+                    } else null
+                    recovered ?: stored
                 }
-            } else if (illustrations.isNotEmpty() && epub.isFile) {
-                read(epub)?.pageCounts.orEmpty()
-            } else emptyMap()
+            }
             val imageCache = IllustrationCache(File(output.parentFile, "cache/images/$stem"), output,
                 illustrations.takeIf { value.has("illustrations") })
             return EpubChapters(id as? String, ids, count, missing, illustrations, value.has("illustrations"),
@@ -223,7 +335,8 @@ internal class EpubChapters(
 
         private val chapter = Regex("""(?:OEBPS/chapters/chapter|EPUB/chap)_[0-9]+(?:_b([0-9]+)_([cp])([0-9]+))?\.xhtml""")
         private val whitespace = Regex("""[\s\p{Zs}]+""")
-        private val legacyInline = Regex("""</?(?:b|strong|i|em|span|u)>""", RegexOption.IGNORE_CASE)
+        private val proseLabel = Regex("""</?([a-zA-Z][a-zA-Z0-9:-]*)>""")
+        private val legacyInline = Regex("""</?(b|strong|i|em|span|u|del|s|sup|sub|small|a)(?:\s+[^<>]*)?>""", RegexOption.IGNORE_CASE)
         private val image = Regex("""<img[\s/>]""", RegexOption.IGNORE_CASE)
         private val identifier = Regex(""">ciweimao_([0-9]+)(?:_|<)""")
 
@@ -248,6 +361,8 @@ internal class EpubChapters(
                 val ids = mutableSetOf<String>()
                 val pictures = illustrationKeys(zip)
                 val pages = mutableMapOf<String, Int>()
+                val bodyPages = mutableMapOf<String, Int>()
+                var knownBoundaries = true
                 var bookId: String? = null
                 var count = 0
                 for (entry in zip.entries()) {
@@ -265,10 +380,22 @@ internal class EpubChapters(
                         ids += id
                         // Count rendered occurrences. Multiple pages can share one asset.
                         if (pictures.isNotEmpty()) {
-                            val n = zip.getInputStream(entry).bufferedReader().use { input ->
-                                image.findAll(input.readText()).count()
+                            val html = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                            val end = html.indexOf(CHAPTER_BODY_END)
+                            val boundary = if (end >= 0) end else html.length
+                            // Legacy HTML can turn prose into a p element, or absorb
+                            // the real separator in an unclosed div. Verify the
+                            // original chapter files before accepting fewer body pages.
+                            if (end < 0 && html.substringAfter("</h1>").contains("——作者的话——") &&
+                                image.containsMatchIn(html)) knownBoundaries = false
+                            var total = 0
+                            var body = 0
+                            for (occurrence in image.findAll(html)) {
+                                total++
+                                if (occurrence.range.first < boundary) body++
                             }
-                            if (n > 0) pages[id] = n
+                            if (total > 0) pages[id] = total
+                            if (body > 0) bodyPages[id] = body
                         }
                     }
                     count++
@@ -282,7 +409,8 @@ internal class EpubChapters(
                 }
                 val missing = zip.comment?.takeIf { it.startsWith(MISSING_IMAGE_PREFIX) }
                     ?.removePrefix(MISSING_IMAGE_PREFIX)?.split(',')?.toSet().orEmpty()
-                EpubChapters(bookId, ids, count, missing, pictures, illustrationsKnown = true, pageCounts = pages)
+                EpubChapters(bookId, ids, count, missing, pictures, illustrationsKnown = true,
+                    pages = ChapterPages(pages, bodyPages.takeIf { knownBoundaries }))
             }
         }
     }
