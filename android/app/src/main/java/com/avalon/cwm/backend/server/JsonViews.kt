@@ -27,6 +27,7 @@ fun localBooksJson(values: Iterable<LocalBookSummary>): JSONArray = JSONArray(
             .put("author", value.author)
             .put("cover", value.cover)
             .put("chapters_cached", value.chaptersCached)
+            .put("chapters_paired", value.chaptersPaired)
             .put("unknown", value.unknown)
     },
 )

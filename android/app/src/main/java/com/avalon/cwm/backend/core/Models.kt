@@ -41,6 +41,7 @@ data class LocalBookSummary(
     val cover: String,
     val chaptersCached: Int,
     val unknown: Boolean,
+    val chaptersPaired: Int = 0,
 )
 
 data class LibraryBookSummary(

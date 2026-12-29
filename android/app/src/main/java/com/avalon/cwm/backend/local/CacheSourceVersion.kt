@@ -214,16 +214,17 @@ internal fun importedBookVersions(
     checkChapter: ((File, ByteArray) -> Unit)? = null,
 ): JSONObject {
     val byChapter = mutableMapOf<String, MutableList<File>>()
+    val chapters = files.values.flatMapTo(mutableSetOf()) { it.mapNotNull(::chapterFileId) }
     for (key in keys.checkedChildren()) {
         checkActive()
         if (!key.hasCacheContent()) continue
-        val chapter = keyChapterId(key.name) ?: continue
+        val chapter = keyChapterId(key.name, chapters) ?: continue
         byChapter.getOrPut(chapter) { mutableListOf() } += key
     }
     // Compare only names and bytes of imported chapters and their matching
     // keys. No unrelated key contents or other books are read for this check.
     val originalKeys = original?.keys?.checkedChildren()?.filter { it.hasCacheContent() }
-        ?.groupBy { keyChapterId(it.name) }
+        ?.groupBy { keyChapterId(it.name, chapters) }
     val message = "复制期间章节或密钥已变化，请停止写入后重新导入"
     val result = JSONObject()
     fun content(file: File, source: File?): String =

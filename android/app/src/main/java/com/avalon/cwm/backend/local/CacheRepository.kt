@@ -199,13 +199,22 @@ class CacheRepository(private val paths: RuntimePaths) {
                 it.isDirectory && !FileTools.isSymbolicLink(it) &&
                     it.name.toLongOrNull()?.let { id -> id > 0 && id.toString() == it.name } == true
             }.orEmpty()
+            val chapters = directories.associateWith { directory ->
+                directory.listFiles().orEmpty().asSequence()
+                    .filter { it.hasCacheContent() && !FileTools.isSymbolicLink(it) }
+                    .mapNotNull { chapterFileId(it.name) }.toSet()
+            }
+            val known = chapters.values.flatMapTo(mutableSetOf()) { it }
+            val paired = paths.keys.listFiles().orEmpty().asSequence()
+                .filter { it.hasCacheContent() && !FileTools.isSymbolicLink(it) }
+                .mapNotNull { keyChapterId(it.name, known) }.toSet()
             val resumes by lazy { localResumeDirectories(paths, directories.mapTo(mutableSetOf()) { it.name }) }
             directories.sortedBy { it.name.toLong() }.mapNotNull { directory ->
                 val id = directory.name
                 val info = runCatching { database?.getBookInfo(id.toLong()) }.getOrNull()
                 val name = info?.optString("book_name") ?: "未知书籍($id)"
-                val children = directory.listFiles()
-                if (database != null && info != null && name == "未知书籍($id)" && children?.isEmpty() == true &&
+                val ids = chapters.getValue(directory)
+                if (database != null && info != null && name == "未知书籍($id)" && directory.list()?.isEmpty() == true &&
                     runCatching { database.hasBookRecords(id) }.getOrDefault(true).not() &&
                     resumes[id].orEmpty().none { it.checkedChildren().any(File::isVerifiedResume) }) {
                     return@mapNotNull null
@@ -215,9 +224,8 @@ class CacheRepository(private val paths: RuntimePaths) {
                     name = name,
                     author = info?.optString("author_name", "未知") ?: "未知",
                     cover = info?.optString("cover", "").orEmpty(),
-                    chaptersCached = children?.asSequence()
-                        ?.filter { it.hasCacheContent() }?.mapNotNull { chapterFileId(it.name) }
-                        ?.distinct()?.count() ?: 0,
+                    chaptersCached = ids.size,
+                    chaptersPaired = ids.count { it in paired },
                     unknown = name.contains("未知书籍"),
                 )
             }
@@ -820,8 +828,10 @@ class CacheRepository(private val paths: RuntimePaths) {
                         databaseBackup = backup
                     }
                 })
-            val incomingKeys = indexCacheKeys(incoming.keys, checkActive = ::checkActive)
-            chapterCount = checkCacheMerge(paths.data, incoming.data, incomingKeys, ::checkActive)
+            val known = cachedChapterIds(paths.data, ::checkActive).toMutableSet()
+            for (names in imported.values) names.mapNotNullTo(known, ::chapterFileId)
+            val incomingKeys = indexCacheKeys(incoming.keys, checkActive = ::checkActive, knownChapters = known)
+            chapterCount = checkCacheMerge(paths.data, incoming.data, incomingKeys, ::checkActive, known)
             val bound = writable?.resolved()?.put("mode", mode) ?: JSONObject()
             bound.put("read_paths", resolved)
             if (writable != null) {
@@ -833,7 +843,7 @@ class CacheRepository(private val paths: RuntimePaths) {
                     requireImportChapter(paths, chapter, exported, digest)
                 })
             }
-            retainPreviousCache(paths.data, incoming.data, incomingKeys.keys, ::checkActive)
+            retainPreviousCache(paths.data, incoming.data, incomingKeys.keys, ::checkActive, knownChapters = known)
             File(stage, config.name).writeText(configValue)
             File(stage, sourceModeFile.name).writeText(storedMode)
             JsonFiles.write(File(stage, boundSourceFile.name), bound)
@@ -946,6 +956,7 @@ internal fun retainPreviousCache(
     previous: File, incoming: File, replacedKeys: Set<String>, checkActive: () -> Unit,
     removedBooks: Set<String> = emptySet(),
     skipDatabase: Boolean = true,
+    knownChapters: Set<String> = replacedKeys,
 ) {
     fun merge(directory: File, target: File) {
         // Capture the incoming IDs before retaining any earlier files. An old
@@ -966,7 +977,7 @@ internal fun retainPreviousCache(
             } else if (child.isFile && !next.exists()) {
                 if (imported.isNotEmpty() && chapterFileId(child.name)?.let(imported::contains) == true) continue
                 if (directory.parentFile == previous && directory.name == "key" &&
-                    replacedKeys.isNotEmpty() && keyChapterId(child.name) in replacedKeys) continue
+                    replacedKeys.isNotEmpty() && keyChapterId(child.name, knownChapters) in replacedKeys) continue
                 try {
                     Os.link(child.absolutePath, next.absolutePath)
                 } catch (_: Exception) {

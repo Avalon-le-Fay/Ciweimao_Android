@@ -3086,6 +3086,14 @@ function updateLocalSelection(id){
 function updateAllLocalSelections(){
   $('#local-list').querySelectorAll('.local-book').forEach(syncLocalSelectionNode);
 }
+function localCacheBadge(book){
+  if(book.unknown)return '<span class="badge pending">待同步书名</span>';
+  const count=Number(book.chapters_cached),paired=book.chapters_paired;
+  if(!count)return '<span class="badge pending">暂无缓存</span>';
+  if(!Number.isInteger(paired))return '<span class="badge pending">待检查配对</span>';
+  if(!paired)return '<span class="badge pending">未匹配到配套文件</span>';
+  return '<span class="badge '+(paired===count?'ready':'pending')+'">已配对 '+paired+'/'+count+'</span>';
+}
 function renderLocal(animate){
   renderOtherLocalTasks();
   if(animate===undefined)animate=true;
@@ -3097,7 +3105,7 @@ function renderLocal(animate){
       +'<div class="card'+(animate?' stagger-item':'')+' '+(on?'sel':'')+'" style="'+(animate?'--i:'+i:'')+'">'
       +coverEl(b)+'<div class="info"><div class="name">'+esc(b.name)+'</div>'
       +'<div class="meta meta-stack"><span>'+icon('user')+' '+esc(b.author)+'</span><span>ID: '+esc(id)+'</span><span>缓存: '+b.chapters_cached+' 章</span></div>'
-      +'<span class="badge '+(b.unknown?'pending':'ready')+'">'+(b.unknown?'待同步书名':'已就绪')+'</span></div>'
+      +localCacheBadge(b)+'</div>'
       +'<div class="check '+(on?'on':'')+'">'+(on?icon('check'):'')+'</div></div>'
       +'<div class="local-progress-slot" data-progress-key="'+esc(key)+'">'+progHTML(progressCache[id])+'</div></div>';
   }).join('');

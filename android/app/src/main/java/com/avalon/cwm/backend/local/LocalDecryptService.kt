@@ -264,7 +264,8 @@ class LocalDecryptService(
         val encryptedBook = File(paths.data, bookId.toString())
         val chapterFiles = indexVerifiedChapterFiles(encryptedBook, ::checkActive)
         requireRetainedCatalogue(rawBookId, emptySet(), book.divisions.chapterIds(), chapterFiles.keys)
-        val keyFiles = indexCacheKeys(paths.keys, chapterFiles.keys, ::checkActive)
+        val keyFiles = indexCacheKeys(paths.keys, chapterFiles.keys, ::checkActive,
+            cachedChapterIds(paths.data, ::checkActive))
         val total = book.divisions.sumOf { it.chapters.size }.coerceAtLeast(1)
         var done = 0
         var processed = 0
@@ -341,6 +342,12 @@ class LocalDecryptService(
             }
 
             if (processed == 0) {
+                if (chapterFiles.isNotEmpty() && keyFiles.isEmpty()) {
+                    error("已找到 ${chapterFiles.size} 章缓存，但未匹配到配套文件，请核对同一来源的缓存目录")
+                }
+                if (keyFiles.isNotEmpty() && placeholders == 0) {
+                    error("已匹配 ${keyFiles.size} 章配套文件，但未能读取有效正文，请核对缓存是否来自同一批次")
+                }
                 val detail = if (placeholders > 0) "，已跳过 $placeholders 章占位内容" else ""
                 throw IllegalStateException("解密数量为 0$detail，请检查本地缓存文件是否完整")
             }

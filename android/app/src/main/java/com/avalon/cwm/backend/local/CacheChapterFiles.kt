@@ -1,8 +1,9 @@
 package com.avalon.cwm.backend.local
 
-import android.util.Base64
 import com.avalon.cwm.backend.core.FileTools
 import java.io.File
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 // The reader and the importer must agree about what constitutes a chapter.
 // A numeric prefix alone is not sufficient, for example for an attached PNG.
@@ -83,19 +84,40 @@ internal class CacheChapterReferences(
     }
 }
 
-// Match the legacy numeric prefix only on a key filename, never an attached
-// document. Android's permissive decoder would also skip punctuation.
+// Only recognise a composite filename when its chapter exists. Keep the
+// unqualified parser for deletion, which must not infer ownership from a prefix.
 private val encodedFile = Regex("[a-zA-Z0-9+]+={0,2}")
 private val attachedDocument = Regex("""(?i).*\.(?:txt|json|png|jpg|jpeg|gif|webp|epub|zip|pdf)""")
-internal fun keyChapterId(name: String): String? {
+@OptIn(ExperimentalEncodingApi::class)
+internal fun keyChapterId(name: String, knownChapters: Set<String> = emptySet()): String? {
     if (!encodedFile.matches(name)) return null
     val decoded = try {
-        String(Base64.decode(name, Base64.DEFAULT), Charsets.UTF_8)
+        String(Base64.decode(name), Charsets.UTF_8)
     } catch (_: IllegalArgumentException) {
         return null
     }
     if (attachedDocument.matches(decoded)) return null
-    return decoded.takeWhile { it in '0'..'9' }.takeIf { it.toLongOrNull()?.toString() == it && it != "0" }
+    val digits = decoded.takeWhile { it in '0'..'9' }
+        .takeIf { it.toLongOrNull()?.toString() == it && it != "0" } ?: return null
+    // Some reader versions concatenate a nine-digit chapter and seven more
+    // digits without a separator. Never match arbitrary shorter IDs.
+    if (digits.length == 16 && digits == decoded && digits !in knownChapters) {
+        val chapter = digits.take(9)
+        if (chapter in knownChapters) return chapter
+    }
+    return digits
+}
+
+internal fun cachedChapterIds(books: File, checkActive: () -> Unit): Set<String> = buildSet {
+    if (!books.exists()) return@buildSet
+    for (book in books.checkedChildren()) {
+        checkActive()
+        if (!book.name.all(Char::isDigit) || !book.isDirectory || FileTools.isSymbolicLink(book)) continue
+        for (file in book.checkedChildren()) {
+            checkActive()
+            chapterFileId(file.name)?.let(::add)
+        }
+    }
 }
 
 private fun sameContent(first: File, second: File): Boolean =
@@ -124,8 +146,9 @@ internal fun indexVerifiedChapterFiles(folder: File, checkActive: () -> Unit = {
 
 internal fun indexCacheKeys(
     folder: File, chapters: Set<String>? = null, checkActive: () -> Unit = {},
+    knownChapters: Set<String> = chapters.orEmpty(),
 ): Map<String, File> = indexVerifiedFiles(folder, "密钥文件", checkActive) { name ->
-    keyChapterId(name)?.takeIf { chapters == null || it in chapters }
+    keyChapterId(name, knownChapters)?.takeIf { chapters == null || it in chapters }
 }
 
 /** Do not combine a new body and an old key (or vice versa). Unchanged
@@ -133,11 +156,12 @@ internal fun indexCacheKeys(
  * shared by another book which is absent from this batch. */
 internal fun checkCacheMerge(
     previous: File, incoming: File, incomingKeys: Map<String, File>, checkActive: () -> Unit = {},
+    knownChapters: Set<String> = cachedChapterIds(previous, checkActive) + cachedChapterIds(incoming, checkActive),
 ): Int {
     fun books(root: File) = root.checkedChildren().filter { it.isDirectory && it.name.all(Char::isDigit) }
     val previousKeys = File(previous, "key").takeIf { it.isDirectory }?.checkedChildren().orEmpty()
         .filter { checkActive(); it.hasCacheContent() && !FileTools.isSymbolicLink(it) }
-        .mapNotNull { file -> keyChapterId(file.name)?.let { it to file } }
+        .mapNotNull { file -> keyChapterId(file.name, knownChapters)?.let { it to file } }
         .groupBy({ it.first }, { it.second })
     val updated = mutableMapOf<String, Set<String>>()
     val message = "只更新了正文或密钥，无法确认属于同一批次，已保留原缓存。请同时导入配套文件"

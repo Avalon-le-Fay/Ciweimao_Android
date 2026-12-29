@@ -40,6 +40,17 @@ const requestIds=source('const pageId=', 'function postJson(');
 const sourceDetails=source('function sourcePaths(', 'let localTaskRevision=');
 const split=source('function splitPayload()', 'function setImportMode(');
 
+test('a recognised local title does not imply its cached chapters have matching files',()=>{
+  const {localCacheBadge:badge}=setup(source('function localCacheBadge(', 'function renderLocal('));
+  const book={chapters_cached:425,unknown:false};
+  assert.match(badge(book),/pending.*待检查配对/);
+  assert.match(badge({...book,chapters_paired:0}),/pending.*未匹配到配套文件/);
+  assert.match(badge({...book,chapters_paired:424}),/pending.*424\/425/);
+  assert.match(badge({...book,chapters_paired:425}),/ready.*425\/425/);
+  assert.match(badge({...book,chapters_cached:0,chapters_paired:0}),/pending.*暂无缓存/);
+  assert.match(badge({...book,unknown:true,chapters_paired:425}),/待同步书名/);
+});
+
 test('Root confirmation submits the original paths once, ignoring other or repeated callbacks',async()=>{
   let id;
   const posted=[];
